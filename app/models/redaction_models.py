@@ -1,6 +1,15 @@
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+
+# Keep numbering within JavaScript's safe integer range.
+MAX_IMAGE_AREA_NUMBER = 9_007_199_254_740_991
+
+ImageAreaNumber = Annotated[
+    int,
+    Field(strict=True, ge=1, le=MAX_IMAGE_AREA_NUMBER),
+]
 
 
 class TextRedactionDecision(BaseModel):
@@ -64,6 +73,7 @@ class ImageAreaRedactionDecision(BaseModel):
     pageNumber: int = Field(ge=1)
     imageId: str = Field(min_length=1, max_length=512)
     areaId: str = Field(min_length=1, max_length=128)
+    areaNumber: ImageAreaNumber | None = None
     rect: ImageAreaRect
     action: Literal["redact"]
     source: Literal["manual"]
@@ -102,3 +112,4 @@ class SaveRedactionDecisionsRequest(BaseModel):
     documentId: str
     decisions: list[RedactionDecision]
     expectedRevision: int
+    imageAreaCounters: dict[str, ImageAreaNumber] | None = None
