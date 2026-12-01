@@ -70,7 +70,7 @@ jobs:
         id: build
         env:
           REGISTRY: ${{ steps.login-ecr.outputs.registry }}
-          REPOSITORY: justice-redact/justice-redact-${{ needs.set-environment.outputs.target_env }}
+          REPOSITORY: justice-redact-${{ needs.set-environment.outputs.target_env }}
           IMAGE_TAG: ${{ github.sha }}
           GITHUB_TOKEN: ${{ steps.octo_sts.outputs.token }}
         run: |
