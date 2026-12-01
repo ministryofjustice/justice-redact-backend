@@ -1,6 +1,7 @@
 from collections.abc import Callable
 from fractions import Fraction
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import time
 
 from fastapi import HTTPException
@@ -32,6 +33,10 @@ from app.services.review_result_store import get_review_result
 from app.services.s3_keys import (
     document_geometry_chunk_key,
     document_geometry_manifest_key,
+    processing_geometry_chunk_key,
+    processing_geometry_manifest_key,
+    processing_claim_geometry_chunk_key,
+    processing_claim_geometry_manifest_key,
     original_pdf_key,
     redaction_run_exempt_pdf_key,
     redaction_run_redacted_pdf_key,
@@ -118,6 +123,7 @@ def build_pdf_handler_decisions(
                     text=decision.text,
                     source=decision.source,
                     action=decision.action,
+                    redaction_group_id=decision.redactionGroupId,
                 )
             )
             continue
@@ -134,6 +140,7 @@ def build_pdf_handler_decisions(
                     text=decision.text,
                     source=decision.source,
                     action=decision.action,
+                    redaction_group_id=decision.redactionGroupId,
                 )
             )
             continue
@@ -306,10 +313,63 @@ def group_decisions_by_chunk(
     return grouped
 
 
+def has_applied_content_redactions(
+    *,
+    resolved_decisions: list[tuple],
+    excluded_page_numbers: list[int],
+) -> bool:
+    """
+    Report whether the redacted PDF has an applied content redaction.
+
+    Only explicit, successfully resolved vetter redactions on pages
+    retained in the redacted PDF qualify. AI suggestions, unresolved
+    operations and redactions on exempted/deleted pages do not.
+    """
+    excluded_pages = set(excluded_page_numbers)
+
+    for decision, resolved in resolved_decisions:
+        if (
+            resolved is not None
+            and decision.action == "redact"
+            and decision.source != "ai"
+            and decision.page_number not in excluded_pages
+        ):
+            return True
+
+    return False
+
+
 def apply_redactions_for_document(
     *,
     document_id: str,
     run_id: str,
+    claim_id: str,
+    request: ApplyRedactionsRequest,
+    is_redaction_active=lambda: True,
+    progress_callback: Callable[[int], None] | None = None,
+) -> dict:
+    """Process PDFs inside a private, automatically cleaned workspace."""
+    with TemporaryDirectory(
+        prefix=".jr-redaction-",
+        dir="/tmp",
+    ) as temporary_directory:
+        return _apply_redactions_for_document_in_workspace(
+            workspace=Path(temporary_directory),
+            document_id=document_id,
+            run_id=run_id,
+            claim_id=claim_id,
+            request=request,
+            is_redaction_active=is_redaction_active,
+            progress_callback=progress_callback,
+        )
+
+
+def _apply_redactions_for_document_in_workspace(
+    *,
+    workspace: Path,
+    document_id: str,
+    run_id: str,
+    claim_id: str,
     request: ApplyRedactionsRequest,
     is_redaction_active=lambda: True,
     progress_callback: Callable[[int], None] | None = None,
@@ -369,6 +429,40 @@ def apply_redactions_for_document(
         document_id,
     )
 
+    # Legacy review results have no processingAssets metadata.
+    # New results identify the job containing their geometry.
+    processing_assets = (
+        review_result.get("processingAssets")
+        if isinstance(review_result, dict)
+        else None
+    )
+
+    geometry_job_id = None
+    geometry_claim_id = None
+
+    if processing_assets is None:
+        # Legacy document-level geometry.
+        pass
+    elif (
+        isinstance(processing_assets, dict)
+        and processing_assets.get("layout") == "job"
+        and isinstance(processing_assets.get("jobId"), str)
+        and processing_assets["jobId"]
+    ):
+        geometry_job_id = processing_assets["jobId"]
+    elif (
+        isinstance(processing_assets, dict)
+        and processing_assets.get("layout") == "claim"
+        and isinstance(processing_assets.get("jobId"), str)
+        and processing_assets["jobId"]
+        and isinstance(processing_assets.get("claimId"), str)
+        and processing_assets["claimId"]
+    ):
+        geometry_job_id = processing_assets["jobId"]
+        geometry_claim_id = processing_assets["claimId"]
+    else:
+        raise ValueError("Invalid processing asset storage metadata")
+
     ai_findings = (
         review_result.get("findings", []) if isinstance(review_result, dict) else []
     )
@@ -390,13 +484,13 @@ def apply_redactions_for_document(
         flush=True,
     )
 
-    pdf_path = Path("/tmp") / f"{document_id}-{run_id}.pdf"
+    pdf_path = workspace / "original.pdf"
 
-    redacted_output_path = Path("/tmp") / f"{document_id}-{run_id}-redacted.pdf"
+    redacted_output_path = workspace / "redacted.pdf"
 
-    vetted_output_path = Path("/tmp") / f"{document_id}-{run_id}-vetted.pdf"
+    vetted_output_path = workspace / "vetted.pdf"
 
-    exempt_output_path = Path("/tmp") / f"{document_id}-{run_id}-exempt.pdf"
+    exempt_output_path = workspace / "exempt.pdf"
 
     start = time.perf_counter()
 
@@ -417,11 +511,23 @@ def apply_redactions_for_document(
 
     start = time.perf_counter()
 
-    manifest = download_json_from_s3(
-        document_geometry_manifest_key(
+    if geometry_job_id is None:
+        manifest_key = document_geometry_manifest_key(
+            document_id
+        )
+    elif geometry_claim_id is None:
+        manifest_key = processing_geometry_manifest_key(
             document_id,
-        ),
-    )
+            geometry_job_id,
+        )
+    else:
+        manifest_key = processing_claim_geometry_manifest_key(
+            document_id,
+            geometry_job_id,
+            geometry_claim_id,
+        )
+
+    manifest = download_json_from_s3(manifest_key)
 
     print(
         f"[REDACTION_TIMING] "
@@ -483,12 +589,26 @@ def apply_redactions_for_document(
 
         chunk_start = time.perf_counter()
 
-        chunk_geometry = download_json_from_s3(
-            document_geometry_chunk_key(
+        if geometry_job_id is None:
+            chunk_key = document_geometry_chunk_key(
                 document_id,
                 chunk_index,
-            ),
-        )
+            )
+        elif geometry_claim_id is None:
+            chunk_key = processing_geometry_chunk_key(
+                document_id,
+                geometry_job_id,
+                chunk_index,
+            )
+        else:
+            chunk_key = processing_claim_geometry_chunk_key(
+                document_id,
+                geometry_job_id,
+                geometry_claim_id,
+                chunk_index,
+            )
+
+        chunk_geometry = download_json_from_s3(chunk_key)
 
         chunk_document = Document.model_validate(
             chunk_geometry,
@@ -610,6 +730,11 @@ def apply_redactions_for_document(
 
     redacted_excluded_page_numbers = sorted(
         set(exempt_page_numbers + deleted_page_numbers)
+    )
+
+    has_content_redactions = has_applied_content_redactions(
+        resolved_decisions=resolved_decisions,
+        excluded_page_numbers=redacted_excluded_page_numbers,
     )
 
     # Exempt pages are removed from the vetted copy because they are
@@ -777,10 +902,7 @@ def apply_redactions_for_document(
 
     upload_file_to_s3(
         redacted_output_path,
-        redaction_run_redacted_pdf_key(
-            document_id,
-            run_id,
-        ),
+        redaction_run_redacted_pdf_key(document_id, run_id, claim_id),
     )
 
     completed_uploads += 1
@@ -807,10 +929,7 @@ def apply_redactions_for_document(
 
     upload_file_to_s3(
         vetted_output_path,
-        redaction_run_vetted_pdf_key(
-            document_id,
-            run_id,
-        ),
+        redaction_run_vetted_pdf_key(document_id, run_id, claim_id),
     )
 
     completed_uploads += 1
@@ -838,10 +957,7 @@ def apply_redactions_for_document(
 
         upload_file_to_s3(
             exempt_output_path,
-            redaction_run_exempt_pdf_key(
-                document_id,
-                run_id,
-            ),
+            redaction_run_exempt_pdf_key(document_id, run_id, claim_id),
         )
 
         completed_uploads += 1
@@ -882,24 +998,16 @@ def apply_redactions_for_document(
         "redactedExcludedPages": (redacted_excluded_page_numbers),
         "vettedExcludedPages": (vetted_excluded_page_numbers),
         "pageCounts": page_counts,
+        "hasContentRedactions": has_content_redactions,
         "decisionTypes": sorted({decision.kind for decision in request.decisions}),
         "exportPath": (
-            redaction_run_redacted_pdf_key(
-                document_id,
-                run_id,
-            )
+            redaction_run_redacted_pdf_key(document_id, run_id, claim_id)
         ),
         "vettedExportPath": (
-            redaction_run_vetted_pdf_key(
-                document_id,
-                run_id,
-            )
+            redaction_run_vetted_pdf_key(document_id, run_id, claim_id)
         ),
         "exemptExportPath": (
-            redaction_run_exempt_pdf_key(
-                document_id,
-                run_id,
-            )
+            redaction_run_exempt_pdf_key(document_id, run_id, claim_id)
             if exempt_page_numbers
             else None
         ),
