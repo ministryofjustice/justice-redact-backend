@@ -259,3 +259,159 @@ def test_save_redaction_decisions_locks_document_before_decision_row(
 
     assert "FROM redaction_decisions" in decision_lookup
     assert "FOR UPDATE" in decision_lookup
+
+
+def _numbered_image_area(area_id, number):
+    return {
+        "kind": "image_area",
+        "pageNumber": 1,
+        "imageId": "image-1",
+        "areaId": area_id,
+        "areaNumber": number,
+        "rect": {
+            "x0": 0.1,
+            "y0": 0.2,
+            "x1": 0.5,
+            "y1": 0.6,
+        },
+        "action": "redact",
+        "source": "manual",
+    }
+
+
+def test_numbering_survives_deleting_all_areas(monkeypatch):
+    decision = SimpleNamespace(
+        document_id="document-123",
+        decisions_json={
+            "documentId": "document-123",
+            "decisions": [_numbered_image_area("area-5", 5)],
+            "imageAreaCounters": {"1:image-1": 7},
+        },
+        revision=4,
+        updated_at=datetime.now(timezone.utc),
+    )
+
+    session = FakeSession(decision)
+
+    monkeypatch.setattr(
+        redaction_decision_store,
+        "SessionLocal",
+        lambda: session,
+    )
+
+    result = redaction_decision_store.save_redaction_decisions(
+        document_id="document-123",
+        decisions_json={
+            "documentId": "document-123",
+            "decisions": [],
+            "imageAreaCounters": {"1:image-1": 7},
+        },
+        expected_revision=4,
+    )
+
+    assert result == {"saved": True, "revision": 5}
+
+    restored = redaction_decision_store.get_redaction_decision_state(
+        "document-123"
+    )
+
+    assert restored["decisions"] == []
+    assert restored["imageAreaCounters"] == {"1:image-1": 7}
+
+    result = redaction_decision_store.save_redaction_decisions(
+        document_id="document-123",
+        decisions_json={
+            "documentId": "document-123",
+            "decisions": [_numbered_image_area("area-8", 8)],
+            "imageAreaCounters": {"1:image-1": 8},
+        },
+        expected_revision=5,
+    )
+
+    assert result == {"saved": True, "revision": 6}
+
+    restored = redaction_decision_store.get_redaction_decision_state(
+        "document-123"
+    )
+
+    assert restored["decisions"][0]["areaNumber"] == 8
+    assert restored["imageAreaCounters"] == {"1:image-1": 8}
+
+
+def test_invalid_numbering_does_not_modify_saved_state(monkeypatch):
+    import pytest
+    from copy import deepcopy
+    from app.services.image_area_numbering import ImageAreaNumberingError
+
+    decision = SimpleNamespace(
+        document_id="document-123",
+        decisions_json={
+            "documentId": "document-123",
+            "decisions": [_numbered_image_area("area-5", 5)],
+            "imageAreaCounters": {"1:image-1": 7},
+        },
+        revision=4,
+        updated_at=datetime.now(timezone.utc),
+    )
+
+    previous = deepcopy(decision.decisions_json)
+
+    session = FakeSession(decision)
+
+    monkeypatch.setattr(
+        redaction_decision_store,
+        "SessionLocal",
+        lambda: session,
+    )
+
+    with pytest.raises(ImageAreaNumberingError):
+        redaction_decision_store.save_redaction_decisions(
+            document_id="document-123",
+            decisions_json={
+                "documentId": "document-123",
+                "decisions": [_numbered_image_area("new-area", 6)],
+                "imageAreaCounters": {"1:image-1": 7},
+            },
+            expected_revision=4,
+        )
+
+    assert decision.decisions_json == previous
+    assert decision.revision == 4
+    assert session.committed is False
+
+
+def test_stale_numbering_save_is_rejected_before_validation(monkeypatch):
+    decision = SimpleNamespace(
+        document_id="document-123",
+        decisions_json={
+            "documentId": "document-123",
+            "decisions": [],
+            "imageAreaCounters": {"1:image-1": 7},
+        },
+        revision=5,
+        updated_at=datetime.now(timezone.utc),
+    )
+
+    session = FakeSession(decision)
+
+    monkeypatch.setattr(
+        redaction_decision_store,
+        "SessionLocal",
+        lambda: session,
+    )
+
+    result = redaction_decision_store.save_redaction_decisions(
+        document_id="document-123",
+        decisions_json={
+            "documentId": "document-123",
+            "decisions": [],
+            "imageAreaCounters": {"1:image-1": 4},
+        },
+        expected_revision=4,
+    )
+
+    assert result == {"saved": False, "revision": 5}
+    assert decision.decisions_json["imageAreaCounters"] == {
+        "1:image-1": 7
+    }
+    assert session.committed is False

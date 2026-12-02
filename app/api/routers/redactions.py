@@ -22,6 +22,7 @@ from app.services.redaction_decision_store import (
 )
 from app.api.dependencies.auth import get_current_user
 from app.services.auth_service import AuthenticatedUser
+from app.services.image_area_numbering import ImageAreaNumberingError
 
 router = APIRouter(prefix="/documents", tags=["redactions"])
 
@@ -56,16 +57,30 @@ async def save_document_redaction_decisions(
             detail="Document ID mismatch",
         )
 
-    result = save_redaction_decisions(
-        document_id=document_id,
-        decisions_json={
-            "documentId": request.documentId,
-            "decisions": [
-                decision.model_dump(exclude_none=True) for decision in request.decisions
-            ],
-        },
-        expected_revision=request.expectedRevision,
-    )
+    decisions_json = {
+        "documentId": request.documentId,
+        "decisions": [
+            decision.model_dump(exclude_none=True)
+            for decision in request.decisions
+        ],
+    }
+
+    if request.imageAreaCounters is not None:
+        decisions_json["imageAreaCounters"] = (
+            request.imageAreaCounters
+        )
+
+    try:
+        result = save_redaction_decisions(
+            document_id=document_id,
+            decisions_json=decisions_json,
+            expected_revision=request.expectedRevision,
+        )
+    except ImageAreaNumberingError as error:
+        raise HTTPException(
+            status_code=422,
+            detail=str(error),
+        ) from error
 
     if not result["saved"]:
         raise HTTPException(
