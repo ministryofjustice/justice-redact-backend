@@ -116,7 +116,7 @@ jobs:
 
           # Analytical Platform data extractor — enabled for dev and staging.
           # Production remains disabled until its AP data-export configuration is provisioned.
-          if [ "${ENVIRONMENT}" = "dev" ] || [ "${ENVIRONMENT}" = "staging" || [ "${ENVIRONMENT}" = "main"]; then
+          if [ "${ENVIRONMENT}" = "dev" ] || [ "${ENVIRONMENT}" = "staging" ]; then
             envsubst < deployments/templates/data-extractor-job.yml > k8s/app/data-extractor-job.yml
           fi
           
