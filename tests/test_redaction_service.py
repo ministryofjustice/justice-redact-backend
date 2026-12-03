@@ -146,13 +146,17 @@ def test_apply_redactions_reports_progress_for_two_export_path(
     monkeypatch.setattr(
         redaction_service,
         "download_file_from_s3",
-        lambda *args, **kwargs: None,
+        _download_fixture_source,
     )
 
     monkeypatch.setattr(
         redaction_service,
         "download_json_from_s3",
         lambda key: {
+            "sourceBinding": _fixture_source_binding(
+                "document-123"
+            ),
+            "document_id": "document-123",
             "totalPages": 3,
             "chunks": [
                 {"chunkIndex": 1, "pageStart": 1, "pageEnd": 3},
@@ -319,13 +323,17 @@ def test_apply_redactions_reports_progress_for_three_export_path(
     monkeypatch.setattr(
         redaction_service,
         "download_file_from_s3",
-        lambda *args, **kwargs: None,
+        _download_fixture_source,
     )
 
     monkeypatch.setattr(
         redaction_service,
         "download_json_from_s3",
         lambda key: {
+            "sourceBinding": _fixture_source_binding(
+                "document-123"
+            ),
+            "document_id": "document-123",
             "totalPages": 3,
             "chunks": [],
         },
@@ -484,7 +492,7 @@ def test_redaction_uses_published_processing_claim_geometry(
     monkeypatch.setattr(
         redaction_service,
         "download_file_from_s3",
-        lambda *args, **kwargs: None,
+        _download_fixture_source,
     )
 
     requested_keys = []
@@ -494,6 +502,9 @@ def test_redaction_uses_published_processing_claim_geometry(
 
         if key == manifest_key:
             return {
+                "sourceBinding": _fixture_source_binding(
+                    document_id
+                ),
                 "totalPages": 1,
                 "chunks": [
                     {
@@ -505,7 +516,13 @@ def test_redaction_uses_published_processing_claim_geometry(
             }
 
         if key == chunk_key:
-            return {"geometry": "winning-claim"}
+            return {
+                "geometry": "winning-claim",
+                "document_id": document_id,
+                "sourceBinding": _fixture_source_binding(
+                    document_id
+                ),
+            }
 
         pytest.fail(f"Unexpected S3 geometry read: {key}")
 
@@ -602,3 +619,34 @@ def test_redaction_uses_published_processing_claim_geometry(
         manifest_key,
         chunk_key,
     ]
+
+
+def _fixture_source_binding(document_id):
+    """Independently construct the expected test source binding."""
+
+    import hashlib
+
+    import pymupdf
+
+    return {
+        "version": "rawdict-source-v1",
+        "documentId": document_id,
+        "sha256": hashlib.sha256(
+            b"SYNTHETIC_SOURCE"
+        ).hexdigest(),
+        "pymupdfVersion": str(pymupdf.VersionBind),
+        "mupdfVersion": str(pymupdf.VersionFitz),
+        "rawdictFlags": (
+            pymupdf.TEXTFLAGS_RAWDICT
+            & ~pymupdf.TEXT_PRESERVE_IMAGES
+        ),
+        "smallGlyphHeights": True,
+    }
+
+
+def _download_fixture_source(key, destination):
+    """Simulate an S3 download into the real private workspace."""
+
+    from pathlib import Path
+
+    Path(destination).write_bytes(b"SYNTHETIC_SOURCE")

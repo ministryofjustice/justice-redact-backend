@@ -21,6 +21,7 @@ def test_build_review_search_pages_keeps_only_searchable_text_data():
         {
             "pageNumber": 7,
             "pageId": "page-7",
+            "offsetEncoding": "utf16-v1",
             "textItems": [
                 {
                     "itemId": "item-1",
@@ -60,6 +61,7 @@ def test_build_review_search_pages_keeps_only_searchable_text_data():
         {
             "pageNumber": 7,
             "pageId": "page-7",
+            "offsetEncoding": "utf16-v1",
             "textItems": [
                 {
                     "itemId": "item-1",
@@ -79,6 +81,7 @@ def test_build_review_search_pages_preserves_table_cell_identity_and_text():
         {
             "pageNumber": 12,
             "pageId": "page-12",
+            "offsetEncoding": "utf16-v1",
             "textItems": [],
             "tables": [
                 {
@@ -129,6 +132,7 @@ def test_build_review_search_pages_preserves_table_cell_identity_and_text():
         {
             "pageNumber": 12,
             "pageId": "page-12",
+            "offsetEncoding": "utf16-v1",
             "textItems": [],
             "tables": [
                 {

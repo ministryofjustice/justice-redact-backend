@@ -1,8 +1,19 @@
+from app.services.review_layout import (
+    build_heading_profile,
+    build_review_search_order,
+    collect_heading_size_keys,
+)
+
+from app.services.pdf_source_integrity import (
+    assert_pdf_source_binding,
+    build_pdf_source_binding,
+)
+
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from fractions import Fraction
-import shutil
 import time
 import pymupdf
 
@@ -407,6 +418,8 @@ def build_review_search_pages(
                                 "colIndex",
                                 0,
                             ),
+                            "rowSpan": cell.get("rowSpan", 1),
+                            "colSpan": cell.get("colSpan", 1),
                             "text": cell.get(
                                 "text",
                                 "",
@@ -444,6 +457,11 @@ def build_review_search_pages(
             search_tables.append(
                 {
                     "tableId": table["tableId"],
+                    **{
+                        key: table[key]
+                        for key in ("rowCount", "columnCount")
+                        if key in table
+                    },
                     "bbox": None,
                     "rows": search_rows,
                 }
@@ -453,6 +471,12 @@ def build_review_search_pages(
             {
                 "pageNumber": page["pageNumber"],
                 "pageId": page.get("pageId"),
+                "offsetEncoding": page.get("offsetEncoding"),
+                **(
+                    {"searchOrder": build_review_search_order(page)}
+                    if page.get("layout") is not None
+                    else {}
+                ),
                 "textItems": [
                     {
                         "itemId": item["itemId"],
@@ -477,6 +501,18 @@ def build_review_search_pages(
         )
 
     return search_pages
+
+
+def create_processing_workspace():
+    """
+    Allocate a private workspace for one processing
+    attempt, independent of document or claim identity.
+    """
+
+    return TemporaryDirectory(
+        prefix=".jr-processing-",
+        dir="/tmp",
+    )
 
 
 def process_document_pipeline(
@@ -515,8 +551,11 @@ def process_document_pipeline(
         initial_progress=document["processingProgress"],
     )
 
-    temp_pdf_path = Path("/tmp") / f"{document_id}.pdf"
-    image_preview_dir = Path("/tmp") / "processed" / document_id / "images"
+    temporary_workspace = create_processing_workspace()
+    workspace = Path(temporary_workspace.name)
+
+    temp_pdf_path = workspace / "original.pdf"
+    image_preview_dir = workspace / "images"
 
     try:
         assert_processing_active(is_processing_active)
@@ -532,6 +571,11 @@ def process_document_pipeline(
             "download_file_from_s3",
             document_id,
             time.perf_counter() - start,
+        )
+
+        source_binding = build_pdf_source_binding(
+            document_id=document_id,
+            pdf_path=temp_pdf_path,
         )
 
         page_count = get_pdf_page_count(temp_pdf_path)
@@ -581,6 +625,8 @@ def process_document_pipeline(
         progress_reporter.report(
             PROCESSING_PROGRESS_SETUP_COMPLETE,
         )
+
+        heading_size_keys: set[int] = set()
 
         combined_findings = []
         total_text_items = 0
@@ -643,6 +689,28 @@ def process_document_pipeline(
                 progress_callback=report_chunk_progress,
             )
 
+            # Bind newly extracted geometry to the authoritative
+            # backend document identity before persistence.
+            # Existing page and content identifiers are retained.
+            chunk_document.document_id = document_id
+
+            if (
+                chunk_result.get("offsetEncoding") != "utf16-v1"
+                or chunk_document.review_offset_encoding != "utf16-v1"
+                or any(
+                    page.get("offsetEncoding") != "utf16-v1"
+                    for page in chunk_result.get("pages", [])
+                )
+                or any(
+                    finding.get("offsetEncoding") != "utf16-v1"
+                    for finding in chunk_result.get("findings", [])
+                    if finding.get("kind") in {"text", "table_cell"}
+                )
+            ):
+                raise ValueError(
+                    "INCONSISTENT_PROCESSED_OFFSET_CONTRACT"
+                )
+
             _log_memory_snapshot(
                 point="after_detection",
                 document_id=document_id,
@@ -668,7 +736,10 @@ def process_document_pipeline(
             start = time.perf_counter()
 
             upload_json_to_s3(
-                chunk_document.model_dump(),
+                {
+                    **chunk_document.model_dump(),
+                    "sourceBinding": source_binding,
+                },
                 processing_claim_geometry_chunk_key(
                     document_id,
                     job_id,
@@ -806,6 +877,11 @@ def process_document_pipeline(
 
             start = time.perf_counter()
 
+            # Verify the exact payload about to be stored.
+            heading_size_keys.update(
+                collect_heading_size_keys(review_chunk["pages"])
+            )
+
             upload_json_to_s3(
                 review_chunk,
                 processing_claim_review_chunk_key(
@@ -900,6 +976,14 @@ def process_document_pipeline(
                 postprocessor_cache_size=len(detection_runtime.postprocessor_cache),
             )
 
+        assert_pdf_source_binding(
+            source_binding,
+            build_pdf_source_binding(
+                document_id=document_id,
+                pdf_path=temp_pdf_path,
+            ),
+        )
+
         manifest = {
             "chunkSize": PDF_PROCESSING_CHUNK_SIZE,
             "totalPages": page_count,
@@ -910,7 +994,10 @@ def process_document_pipeline(
         start = time.perf_counter()
 
         upload_json_to_s3(
-            manifest,
+            {
+                **manifest,
+                "sourceBinding": source_binding,
+            },
             processing_claim_geometry_manifest_key(document_id, job_id, claim_id),
         )
 
@@ -923,7 +1010,12 @@ def process_document_pipeline(
         start = time.perf_counter()
 
         upload_json_to_s3(
-            manifest,
+            {
+                **manifest,
+                "headingSizeKeys": build_heading_profile(
+                    heading_size_keys
+                ),
+            },
             processing_claim_review_manifest_key(document_id, job_id, claim_id),
         )
 
@@ -934,6 +1026,7 @@ def process_document_pipeline(
         )
 
         result = {
+            "offsetEncoding": "utf16-v1",
             "summary": {
                 "totalPages": page_count,
                 "totalTextItems": total_text_items,
@@ -1058,11 +1151,4 @@ def process_document_pipeline(
         raise
 
     finally:
-        temp_pdf_path.unlink(
-            missing_ok=True,
-        )
-
-        shutil.rmtree(
-            image_preview_dir.parent,
-            ignore_errors=True,
-        )
+        temporary_workspace.cleanup()

@@ -1,3 +1,9 @@
+from app.services.review_layout import (
+    finalise_review_page_layout,
+    validate_heading_profile,
+    validate_review_search_order,
+)
+
 from app.services.review_image_numbering import (
     assign_review_image_numbers,
     count_review_images,
@@ -19,7 +25,7 @@ from app.services.s3_service import download_json_from_s3
 
 def _get_manifest_chunks(
     document_id: str,
-) -> tuple[list[dict], str | None, str | None]:
+) -> tuple[list[dict], str | None, str | None, list[int] | None]:
     review_result = get_review_result(document_id)
 
     if review_result is None:
@@ -73,10 +79,23 @@ def _get_manifest_chunks(
         )
 
     manifest = download_json_from_s3(manifest_key)
+
+    if not isinstance(manifest, dict):
+        raise ValueError("INVALID_REVIEW_MANIFEST")
+
+    profile = (
+        validate_heading_profile(manifest["headingSizeKeys"])
+        if "headingSizeKeys" in manifest
+        else None
+    )
+
     chunks = manifest.get("chunks", [])
 
     if not isinstance(chunks, list):
-        return [], job_id, claim_id
+        if profile is not None:
+            raise ValueError("INVALID_REVIEW_MANIFEST_CHUNKS")
+
+        return [], job_id, claim_id, profile
 
     return (
         sorted(
@@ -85,6 +104,7 @@ def _get_manifest_chunks(
         ),
         job_id,
         claim_id,
+        profile,
     )
 
 
@@ -148,7 +168,7 @@ def get_review_pages(
     chunks as needed. Retain only counts, not preceding page contents.
     """
     pages: list[dict] = []
-    chunks, job_id, claim_id = _get_manifest_chunks(document_id)
+    chunks, job_id, claim_id, profile = _get_manifest_chunks(document_id)
 
     image_counts: dict[int, int] = {}
 
@@ -230,7 +250,7 @@ def get_review_pages(
             )
 
         pages.extend(
-            page
+            finalise_review_page_layout(page, profile)
             for page in chunk_pages
             if page_start <= page["pageNumber"] <= page_end
         )
@@ -249,7 +269,7 @@ def get_review_search_pages(
     Load compact document-wide data used by Find in document.
     """
     pages: list[dict] = []
-    chunks, job_id, claim_id = _get_manifest_chunks(document_id)
+    chunks, job_id, claim_id, _profile = _get_manifest_chunks(document_id)
 
     for chunk in chunks:
         chunk_index = chunk.get("chunkIndex")
@@ -278,6 +298,38 @@ def get_review_search_pages(
 
         search_chunk = download_json_from_s3(chunk_key)
         chunk_pages = search_chunk.get("pages", [])
+
+        if _profile is not None:
+            if not isinstance(chunk_pages, list):
+                raise ValueError("INVALID_REVIEW_SEARCH_CHUNK")
+
+            first = chunk.get("pageStart")
+            last = chunk.get("pageEnd")
+
+            if (
+                type(first) is not int
+                or type(last) is not int
+                or first < 1
+                or last < first
+                or len(chunk_pages) != last - first + 1
+            ):
+                raise ValueError("INCOMPLETE_REVIEW_SEARCH_CHUNK")
+
+            for page in chunk_pages:
+                validate_review_search_order(page)
+
+                if type(page.get("pageNumber")) is not int:
+                    raise ValueError("INVALID_REVIEW_SEARCH_PAGE_NUMBER")
+
+            numbers = sorted(
+                page["pageNumber"] for page in chunk_pages
+            )
+
+            if any(
+                number != first + index
+                for index, number in enumerate(numbers)
+            ):
+                raise ValueError("INVALID_REVIEW_SEARCH_PAGE_COVERAGE")
 
         if isinstance(chunk_pages, list):
             pages.extend(chunk_pages)

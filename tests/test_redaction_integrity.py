@@ -157,8 +157,32 @@ def test_unexpected_conversion_fails():
 
 
 def test_failed_chunk_assignment_prevents_exports(monkeypatch):
+    import hashlib
+    from pathlib import Path
+
+    import pymupdf
+
+    source_bytes = b"SYNTHETIC_SOURCE"
+
+    source_binding = {
+        "version": "rawdict-source-v1",
+        "documentId": "document-1",
+        "sha256": hashlib.sha256(source_bytes).hexdigest(),
+        "pymupdfVersion": str(pymupdf.VersionBind),
+        "mupdfVersion": str(pymupdf.VersionFitz),
+        "rawdictFlags": (
+            pymupdf.TEXTFLAGS_RAWDICT
+            & ~pymupdf.TEXT_PRESERVE_IMAGES
+        ),
+        "smallGlyphHeights": True,
+    }
+
+    def download_source(key, destination):
+        Path(destination).write_bytes(source_bytes)
+
     decision_input = TextRedactionDecision(
         kind="text",
+        offsetEncoding="utf16-v1",
         pageNumber=1,
         itemId="item-1",
         start=0,
@@ -189,13 +213,14 @@ def test_failed_chunk_assignment_prevents_exports(monkeypatch):
     monkeypatch.setattr(
         redaction_service,
         "download_file_from_s3",
-        lambda *args, **kwargs: None,
+        download_source,
     )
 
     monkeypatch.setattr(
         redaction_service,
         "download_json_from_s3",
         lambda key: {
+            "sourceBinding": source_binding,
             "totalPages": 1,
             "chunks": [],
         },
