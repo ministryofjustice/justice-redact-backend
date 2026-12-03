@@ -16,6 +16,32 @@ from app.services.redaction_integrity import (
 )
 
 
+def _resolved_text_fixture(page):
+    """
+    Structurally valid physical text resolution for
+    backend integrity-validator unit tests.
+
+    Character identities are page-local. Actual source
+    character verification belongs to integration tests.
+    """
+    from justice_redact.pdf_handler.models import BBox
+
+    return SimpleNamespace(
+        page_number=page,
+        item_id=f"item-{page}",
+        precise_boxes=[
+            BBox(
+                x0=10,
+                y0=20,
+                x1=15,
+                y1=30,
+            ),
+        ],
+        source_character_ids=[0],
+        logical_only=False,
+    )
+
+
 def decision(page, kind="text"):
     return SimpleNamespace(
         kind=kind,
@@ -54,17 +80,11 @@ def test_manual_decisions_resolve_across_two_chunks():
         resolved_decisions=[
             (
                 first,
-                SimpleNamespace(
-                    page_number=1,
-                    boxes=[object()],
-                ),
+                _resolved_text_fixture(1),
             ),
             (
                 second,
-                SimpleNamespace(
-                    page_number=101,
-                    boxes=[object()],
-                ),
+                _resolved_text_fixture(101),
             ),
         ],
         **context(),
@@ -92,10 +112,7 @@ def test_manual_decisions_resolve_across_two_chunks():
 def test_resolution_failure_is_fatal(problem, code):
     original = decision(2)
 
-    resolved = SimpleNamespace(
-        page_number=2,
-        boxes=[object()],
-    )
+    resolved = _resolved_text_fixture(2)
 
     decisions = [(original, resolved)]
 
@@ -109,7 +126,7 @@ def test_resolution_failure_is_fatal(problem, code):
         resolved.page_number = 5
 
     if problem == "no_boxes":
-        resolved.boxes = []
+        resolved.precise_boxes = []
 
     with pytest.raises(
         RedactionIntegrityError,
@@ -157,8 +174,32 @@ def test_unexpected_conversion_fails():
 
 
 def test_failed_chunk_assignment_prevents_exports(monkeypatch):
+    import hashlib
+    from pathlib import Path
+
+    import pymupdf
+
+    source_bytes = b"SYNTHETIC_SOURCE"
+
+    source_binding = {
+        "version": "rawdict-source-v1",
+        "documentId": "document-1",
+        "sha256": hashlib.sha256(source_bytes).hexdigest(),
+        "pymupdfVersion": str(pymupdf.VersionBind),
+        "mupdfVersion": str(pymupdf.VersionFitz),
+        "rawdictFlags": (
+            pymupdf.TEXTFLAGS_RAWDICT
+            & ~pymupdf.TEXT_PRESERVE_IMAGES
+        ),
+        "smallGlyphHeights": True,
+    }
+
+    def download_source(key, destination):
+        Path(destination).write_bytes(source_bytes)
+
     decision_input = TextRedactionDecision(
         kind="text",
+        offsetEncoding="utf16-v1",
         pageNumber=1,
         itemId="item-1",
         start=0,
@@ -189,13 +230,14 @@ def test_failed_chunk_assignment_prevents_exports(monkeypatch):
     monkeypatch.setattr(
         redaction_service,
         "download_file_from_s3",
-        lambda *args, **kwargs: None,
+        download_source,
     )
 
     monkeypatch.setattr(
         redaction_service,
         "download_json_from_s3",
         lambda key: {
+            "sourceBinding": source_binding,
             "totalPages": 1,
             "chunks": [],
         },
@@ -270,10 +312,7 @@ def test_precise_only_geometry_is_accepted():
         resolved_decisions=[
             (
                 original,
-                SimpleNamespace(
-                    page_number=2,
-                    precise_boxes=[object()],
-                ),
+                _resolved_text_fixture(2),
             ),
         ],
         **context(),
@@ -335,5 +374,41 @@ def test_duplicate_page_decisions_are_rejected():
                 page_decision(2),
             ],
             total_pages=5,
+            **context(),
+        )
+
+
+@pytest.mark.parametrize(
+    "source_ids",
+    [
+        None,
+        [],
+        [-1],
+        [True],
+        [0, 0],
+        [0, 1],
+    ],
+    ids=[
+        "missing",
+        "empty",
+        "negative",
+        "boolean",
+        "duplicate",
+        "geometry-count-mismatch",
+    ],
+)
+def test_text_resolution_rejects_invalid_source_ids(source_ids):
+    original = decision(2)
+    resolved = _resolved_text_fixture(2)
+
+    resolved.source_character_ids = source_ids
+
+    with pytest.raises(
+        RedactionIntegrityError,
+        match="MANUAL_RESOLUTION_PROVENANCE_INVALID",
+    ):
+        assert_manual_resolution_complete(
+            requested_decisions=[original],
+            resolved_decisions=[(original, resolved)],
             **context(),
         )

@@ -76,6 +76,11 @@ def _signature(decision):
         getattr(decision, "text", None),
         getattr(decision, "source", None),
         getattr(decision, "action", None),
+        _value(
+            decision,
+            "offset_encoding",
+            "offsetEncoding",
+        ),
     )
 
 
@@ -317,22 +322,60 @@ def assert_manual_resolution_complete(
                 resolved_page_number=resolved_page,
             )
 
-        # Use exactly the supported geometry fields consumed by
-        # the PDF export library, in the same priority order.
-        # A merged_bbox alone is insufficient because the export
-        # functions do not consume it as redaction geometry.
-        boxes = next(
-            (
-                value
-                for field in (
-                    "precise_boxes",
-                    "boxes",
-                    "line_boxes",
+        # Text and table-cell decisions require precise
+        # character geometry. Never accept diagnostic
+        # line or merged bounding boxes as a substitute.
+        #
+        # Image decisions retain their existing region
+        # geometry contract.
+        decision_kind = _kind(decision)
+
+        if decision_kind in {"text", "table_cell"}:
+            boxes = getattr(
+                resolved,
+                "precise_boxes",
+                None,
+            )
+        elif decision_kind in {"image", "image_area"}:
+            boxes = getattr(
+                resolved,
+                "boxes",
+                None,
+            )
+        else:
+            boxes = None
+
+        if getattr(resolved, "logical_only", False):
+            if not (
+                decision_kind in {"text", "table_cell"}
+                and resolved.logical_only is True
+                and isinstance(
+                    getattr(decision, "text", None),
+                    str,
                 )
-                if (value := getattr(resolved, field, None))
-            ),
-            None,
-        )
+                and decision.text.isspace()
+                and getattr(
+                    resolved,
+                    "source_character_ids",
+                    None,
+                ) == []
+                and getattr(
+                    resolved,
+                    "precise_boxes",
+                    None,
+                ) == []
+            ):
+                _fail(
+                    "INVALID_LOGICAL_ONLY_RESOLUTION",
+                    "resolution",
+                    decision,
+                    index,
+                    document_id=document_id,
+                    run_id=run_id,
+                    claim_id=claim_id,
+                )
+
+            continue
 
         if not boxes:
             _fail(
@@ -344,6 +387,33 @@ def assert_manual_resolution_complete(
                 run_id=run_id,
                 claim_id=claim_id,
             )
+
+        if decision_kind in {"text", "table_cell"}:
+            source_ids = getattr(
+                resolved,
+                "source_character_ids",
+                None,
+            )
+
+            if (
+                not isinstance(source_ids, list)
+                or not source_ids
+                or any(
+                    type(value) is not int or value < 0
+                    for value in source_ids
+                )
+                or len(source_ids) != len(set(source_ids))
+                or len(source_ids) != len(boxes)
+            ):
+                _fail(
+                    "MANUAL_RESOLUTION_PROVENANCE_INVALID",
+                    "resolution",
+                    decision,
+                    index,
+                    document_id=document_id,
+                    run_id=run_id,
+                    claim_id=claim_id,
+                )
 
     for identity, (index, decision) in expected.items():
         if identity not in seen:
@@ -417,3 +487,27 @@ def assert_page_decisions_valid(
             )
 
         seen_pages[page_number] = index
+
+
+def is_explicit_vetter_resolution(
+    decision,
+    *,
+    vetter_decision_ids: set[int],
+    advisory_decision_ids: set[int],
+) -> bool:
+    """
+    Establish application authority from the original
+    request collections, not the decision's provenance.
+    """
+
+    identity = id(decision)
+
+    is_vetter = identity in vetter_decision_ids
+    is_advisory = identity in advisory_decision_ids
+
+    if is_vetter == is_advisory:
+        raise RedactionIntegrityError(
+            "AMBIGUOUS_RESOLVED_DECISION_OWNERSHIP"
+        )
+
+    return is_vetter

@@ -1,3 +1,9 @@
+from app.services.pdf_source_integrity import (
+    assert_geometry_chunk_source_binding,
+    assert_pdf_source_binding,
+    build_pdf_source_binding,
+)
+
 from collections.abc import Callable
 from fractions import Fraction
 from pathlib import Path
@@ -25,6 +31,7 @@ from app.services.redaction_integrity import (
     assert_manual_conversion_complete,
     assert_manual_chunk_coverage,
     assert_manual_resolution_complete,
+    is_explicit_vetter_resolution,
     assert_page_decisions_valid,
     RedactionIntegrityError,
 )
@@ -121,9 +128,15 @@ def build_pdf_handler_decisions(
 
     for decision in decisions:
         if isinstance(decision, TextRedactionDecision):
+            if decision.offsetEncoding != "utf16-v1":
+                raise RedactionIntegrityError(
+                    "UNVERSIONED_TEXT_REDACTION_DECISION"
+                )
+
             typed_decisions.append(
                 TextSpanDecision(
                     document_id=document_id,
+                    offset_encoding=decision.offsetEncoding,
                     page_number=decision.pageNumber,
                     item_id=decision.itemId,
                     start=decision.start,
@@ -137,9 +150,15 @@ def build_pdf_handler_decisions(
             continue
 
         if isinstance(decision, TableRedactionDecision):
+            if decision.offsetEncoding != "utf16-v1":
+                raise RedactionIntegrityError(
+                    "UNVERSIONED_TEXT_REDACTION_DECISION"
+                )
+
             typed_decisions.append(
                 TableTextSpanDecision(
                     document_id=document_id,
+                    offset_encoding=decision.offsetEncoding,
                     page_number=decision.pageNumber,
                     table_id=decision.tableId,
                     cell_id=decision.cellId,
@@ -219,6 +238,14 @@ def build_ai_pdf_handler_decisions(
         kind = finding.get("kind")
         page_number = finding.get("pageNumber")
 
+        if (
+            kind in {"text", "table_cell"}
+            and finding.get("offsetEncoding") != "utf16-v1"
+        ):
+            raise RedactionIntegrityError(
+                "UNVERSIONED_AI_FINDING_OFFSETS"
+            )
+
         if not isinstance(page_number, int) or page_number <= 0:
             continue
 
@@ -239,6 +266,7 @@ def build_ai_pdf_handler_decisions(
             typed_decisions.append(
                 TextSpanDecision(
                     document_id=document_id,
+                    offset_encoding=finding.get("offsetEncoding"),
                     page_number=page_number,
                     item_id=item_id,
                     start=start,
@@ -270,6 +298,7 @@ def build_ai_pdf_handler_decisions(
             typed_decisions.append(
                 TableTextSpanDecision(
                     document_id=document_id,
+                    offset_encoding=finding.get("offsetEncoding"),
                     page_number=page_number,
                     table_id=table_id,
                     cell_id=cell_id,
@@ -372,6 +401,7 @@ def has_applied_content_redactions(
     for decision, resolved in resolved_decisions:
         if (
             resolved is not None
+            and not getattr(resolved, "logical_only", False)
             and decision.action == "redact"
             and decision.source != "ai"
             and decision.page_number not in excluded_pages
@@ -571,6 +601,21 @@ def _apply_redactions_for_document_in_workspace(
 
     manifest = download_json_from_s3(manifest_key)
 
+    if not isinstance(manifest, dict):
+        raise RedactionIntegrityError(
+            "INVALID_GEOMETRY_MANIFEST"
+        )
+
+    source_binding = build_pdf_source_binding(
+        document_id=document_id,
+        pdf_path=pdf_path,
+    )
+
+    assert_pdf_source_binding(
+        manifest.get("sourceBinding"),
+        source_binding,
+    )
+
     print(
         f"[REDACTION_TIMING] "
         f"load_document_geometry_manifest="
@@ -608,6 +653,23 @@ def _apply_redactions_for_document_in_workspace(
         *typed_decisions,
         *ai_decisions,
     ]
+
+    vetter_decision_ids = {
+        id(decision)
+        for decision in typed_decisions
+    }
+
+    advisory_decision_ids = {
+        id(decision)
+        for decision in ai_decisions
+    }
+
+    if vetter_decision_ids.intersection(
+        advisory_decision_ids
+    ):
+        raise RedactionIntegrityError(
+            "OVERLAPPING_VETTER_AND_ADVISORY_DECISIONS"
+        )
 
     start = time.perf_counter()
 
@@ -666,6 +728,11 @@ def _apply_redactions_for_document_in_workspace(
 
         chunk_geometry = download_json_from_s3(chunk_key)
 
+        assert_geometry_chunk_source_binding(
+            chunk_geometry,
+            source_binding,
+        )
+
         chunk_document = Document.model_validate(
             chunk_geometry,
         )
@@ -684,10 +751,18 @@ def _apply_redactions_for_document_in_workspace(
         )
 
         for decision, resolved in chunk_resolved_decisions:
-            if decision.source == "ai":
-                resolved_ai_suggestions.append((decision, resolved))
+            if is_explicit_vetter_resolution(
+                decision,
+                vetter_decision_ids=vetter_decision_ids,
+                advisory_decision_ids=advisory_decision_ids,
+            ):
+                resolved_decisions.append(
+                    (decision, resolved)
+                )
             else:
-                resolved_decisions.append((decision, resolved))
+                resolved_ai_suggestions.append(
+                    (decision, resolved)
+                )
 
         print(
             f"[REDACTION_TIMING] "

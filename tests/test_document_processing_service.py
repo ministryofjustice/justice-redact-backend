@@ -21,6 +21,7 @@ def test_build_review_search_pages_keeps_only_searchable_text_data():
         {
             "pageNumber": 7,
             "pageId": "page-7",
+            "offsetEncoding": "utf16-v1",
             "textItems": [
                 {
                     "itemId": "item-1",
@@ -60,6 +61,7 @@ def test_build_review_search_pages_keeps_only_searchable_text_data():
         {
             "pageNumber": 7,
             "pageId": "page-7",
+            "offsetEncoding": "utf16-v1",
             "textItems": [
                 {
                     "itemId": "item-1",
@@ -79,6 +81,7 @@ def test_build_review_search_pages_preserves_table_cell_identity_and_text():
         {
             "pageNumber": 12,
             "pageId": "page-12",
+            "offsetEncoding": "utf16-v1",
             "textItems": [],
             "tables": [
                 {
@@ -129,6 +132,7 @@ def test_build_review_search_pages_preserves_table_cell_identity_and_text():
         {
             "pageNumber": 12,
             "pageId": "page-12",
+            "offsetEncoding": "utf16-v1",
             "textItems": [],
             "tables": [
                 {
@@ -143,6 +147,8 @@ def test_build_review_search_pages_preserves_table_cell_identity_and_text():
                                     "tableId": "table-1",
                                     "rowIndex": 2,
                                     "colIndex": 3,
+                                    "rowSpan": 1,
+                                    "colSpan": 1,
                                     "text": "ABC123",
                                     "renderText": "ABC123",
                                     "bbox": None,
@@ -587,3 +593,133 @@ def test_processing_progress_reporter_rejects_invalid_progress(
         match="Processing progress must be between 0 and 99",
     ):
         reporter.report(progress)
+
+
+def _horizontal_review_page():
+    def item(item_id, text):
+        return {
+            "itemId": item_id,
+            "text": text,
+            "renderText": text,
+            "bbox": None,
+        }
+
+    def reference(item_id, role):
+        return {
+            "kind": "text",
+            "itemId": item_id,
+            "role": role,
+        }
+
+    return {
+        "pageNumber": 2,
+        "pageId": "page-2",
+        "offsetEncoding": "utf16-v1",
+        "textItems": [
+            item("application-value", "Visitor request"),
+            item("status-value", "DECLINED"),
+            item("application-label", "Application Type"),
+            item("status-label", "Status"),
+            item("reason-label", "Reason"),
+        ],
+        "tables": [],
+        "images": [],
+        "layout": {
+            "version": 1,
+            "blocks": [
+                {
+                    "kind": "group",
+                    "role": "row",
+                    "children": [
+                        {
+                            "kind": "group",
+                            "role": "field_group",
+                            "children": [
+                                reference(
+                                    "status-label", "label"
+                                ),
+                                reference(
+                                    "status-value", "value"
+                                ),
+                            ],
+                        },
+                        {
+                            "kind": "group",
+                            "role": "field_group",
+                            "children": [
+                                reference(
+                                    "application-label", "label"
+                                ),
+                                reference(
+                                    "application-value", "value"
+                                ),
+                            ],
+                        },
+                        reference("reason-label", "label"),
+                    ],
+                },
+            ],
+        },
+    }
+
+
+def test_review_search_preserves_horizontal_field_order():
+    from app.services.review_layout import (
+        validate_review_search_order,
+    )
+
+    page = _horizontal_review_page()
+
+    result = (
+        document_processing_service.build_review_search_pages(
+            [page],
+        )
+    )
+
+    assert len(result) == 1
+
+    search_page = result[0]
+
+    validate_review_search_order(search_page)
+
+    assert search_page["searchOrder"] == [
+        {"kind": "text", "itemId": item_id}
+        for item_id in [
+            "status-label",
+            "status-value",
+            "application-label",
+            "application-value",
+            "reason-label",
+        ]
+    ]
+
+    assert {
+        item["itemId"]: item["text"]
+        for item in search_page["textItems"]
+    } == {
+        item["itemId"]: item["text"]
+        for item in page["textItems"]
+    }
+
+    assert search_page["offsetEncoding"] == "utf16-v1"
+
+
+def test_horizontal_layout_rejects_duplicate_canonical_reference():
+    import pytest
+
+    from app.services.review_layout import (
+        build_review_search_order,
+    )
+
+    page = _horizontal_review_page()
+
+    row = page["layout"]["blocks"][0]
+
+    row["children"].append({
+        "kind": "text",
+        "itemId": "status-value",
+        "role": "value",
+    })
+
+    with pytest.raises(ValueError):
+        build_review_search_order(page)
