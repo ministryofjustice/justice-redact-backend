@@ -556,3 +556,92 @@ async def test_save_redaction_decisions_checks_ownership_before_write(
 
     assert exc_info.value.status_code == 404
     assert save_called is False
+
+
+@pytest.mark.anyio
+async def test_save_numbered_image_area_metadata(monkeypatch):
+    monkeypatch.setattr(
+        redactions,
+        "get_document_for_user_or_404",
+        lambda document_id, user_id: {"documentId": document_id},
+    )
+
+    captured = {}
+
+    def save(**kwargs):
+        captured.update(kwargs)
+        return {"saved": True, "revision": 5}
+
+    monkeypatch.setattr(redactions, "save_redaction_decisions", save)
+
+    decision = {
+        "kind": "image_area",
+        "pageNumber": 1,
+        "imageId": "image-1",
+        "areaId": "area-5",
+        "areaNumber": 5,
+        "rect": {
+            "x0": 0.1,
+            "y0": 0.2,
+            "x1": 0.5,
+            "y1": 0.6,
+        },
+        "action": "redact",
+        "source": "manual",
+    }
+
+    request = SaveRedactionDecisionsRequest(
+        documentId="document-123",
+        decisions=[decision],
+        imageAreaCounters={"1:image-1": 7},
+        expectedRevision=4,
+    )
+
+    response = await redactions.save_document_redaction_decisions(
+        "document-123",
+        request,
+        current_user=CURRENT_USER,
+    )
+
+    assert response["revision"] == 5
+    assert captured["expected_revision"] == 4
+
+    assert captured["decisions_json"] == {
+        "documentId": "document-123",
+        "decisions": [decision],
+        "imageAreaCounters": {"1:image-1": 7},
+    }
+
+
+@pytest.mark.anyio
+async def test_invalid_image_area_numbering_returns_422(monkeypatch):
+    from app.services.image_area_numbering import ImageAreaNumberingError
+
+    monkeypatch.setattr(
+        redactions,
+        "get_document_for_user_or_404",
+        lambda document_id, user_id: {"documentId": document_id},
+    )
+
+    def reject(**kwargs):
+        raise ImageAreaNumberingError(
+            "Image area counters cannot decrease or be removed"
+        )
+
+    monkeypatch.setattr(redactions, "save_redaction_decisions", reject)
+
+    request = SaveRedactionDecisionsRequest(
+        documentId="document-123",
+        decisions=[],
+        imageAreaCounters={},
+        expectedRevision=4,
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        await redactions.save_document_redaction_decisions(
+            "document-123",
+            request,
+            current_user=CURRENT_USER,
+        )
+
+    assert exc_info.value.status_code == 422
