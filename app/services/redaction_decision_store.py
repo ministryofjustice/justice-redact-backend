@@ -3,6 +3,10 @@ from datetime import datetime, timezone
 from sqlalchemy import select
 from app.models.document import Document
 from app.models.redaction_decision import RedactionDecision
+from app.services.image_area_numbering import (
+    normalize_saved_image_area_numbering,
+    prepare_image_area_numbering,
+)
 
 
 def upsert_redaction_decisions(document_id: str, decisions_json: dict) -> None:
@@ -47,6 +51,11 @@ def save_redaction_decisions(
                     "revision": 0,
                 }
 
+            decisions_json = prepare_image_area_numbering(
+                {},
+                decisions_json,
+            )
+
             redaction_decision = RedactionDecision(
                 document_id=document_id,
                 decisions_json=decisions_json,
@@ -67,6 +76,14 @@ def save_redaction_decisions(
                 "saved": False,
                 "revision": redaction_decision.revision,
             }
+
+        # Validate against the authoritative previous numbering
+        # state only after the expected revision has matched.
+        # Both rows remain locked throughout validation and save.
+        decisions_json = prepare_image_area_numbering(
+            redaction_decision.decisions_json,
+            decisions_json,
+        )
 
         if redaction_decision.decisions_json == decisions_json:
             return {
@@ -103,7 +120,9 @@ def get_redaction_decision_state(
                 "updatedAt": None,
             }
 
-        decisions_json = redaction_decision.decisions_json
+        decisions_json = normalize_saved_image_area_numbering(
+            redaction_decision.decisions_json,
+        )
 
         return {
             "documentId": document_id,
@@ -111,6 +130,14 @@ def get_redaction_decision_state(
             "decisions": decisions_json.get(
                 "decisions",
                 [],
+            ),
+            **(
+                {
+                    "imageAreaCounters":
+                        decisions_json["imageAreaCounters"],
+                }
+                if "imageAreaCounters" in decisions_json
+                else {}
             ),
             "updatedAt": (
                 redaction_decision.updated_at.isoformat()
