@@ -147,6 +147,8 @@ def test_build_review_search_pages_preserves_table_cell_identity_and_text():
                                     "tableId": "table-1",
                                     "rowIndex": 2,
                                     "colIndex": 3,
+                                    "rowSpan": 1,
+                                    "colSpan": 1,
                                     "text": "ABC123",
                                     "renderText": "ABC123",
                                     "bbox": None,
