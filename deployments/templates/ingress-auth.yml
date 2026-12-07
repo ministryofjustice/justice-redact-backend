@@ -1,0 +1,25 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: justice-redact-backend-auth
+  namespace: ${NAMESPACE}
+  annotations:
+    external-dns.alpha.kubernetes.io/aws-weight: '100'
+    external-dns.alpha.kubernetes.io/set-identifier: 'justice-redact-backend-auth-${NAMESPACE}-green'
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "300"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "300"
+    nginx.ingress.kubernetes.io/rewrite-target: /$1
+spec:
+  ingressClassName: ${INGRESS_CLASS}
+  rules:
+    - host: ${BACKEND_INGRESS_HOST}
+      http:
+        paths:
+          - path: /(auth(?:/.*)?)$
+            pathType: ImplementationSpecific
+            backend:
+              service:
+                name: justice-redact-backend-service
+                port:
+                  number: 80
