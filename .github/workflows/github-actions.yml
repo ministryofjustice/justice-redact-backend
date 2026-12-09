@@ -96,9 +96,13 @@ jobs:
           if [ "${ENVIRONMENT}" = "prod" ]; then
             export INGRESS_CLASS="default"
             export SERVICE_ACCOUNT="justice-redact-production"
+            export BACKEND_INGRESS_HOST="justice-redact.apps.live.cloud-platform.service.justice.gov.uk"
+            export AUTH_FRONTEND_BASE_URL="https://justice-redact.service.justice.gov.uk"
           else
             export INGRESS_CLASS="default-non-prod"
             export SERVICE_ACCOUNT="justice-redact-${ENVIRONMENT}"
+            export BACKEND_INGRESS_HOST="${NAMESPACE}.apps.live.cloud-platform.service.justice.gov.uk"
+            export AUTH_FRONTEND_BASE_URL="https://${NAMESPACE}.apps.live.cloud-platform.service.justice.gov.uk"
           fi
 
           envsubst < deployments/templates/deployment.yml > k8s/app/deployment.yml

@@ -377,7 +377,7 @@ def test_send_ready_notification_builds_review_link_and_marks_sent(
     monkeypatch.setattr(
         worker.settings,
         "auth_frontend_base_url",
-        "https://justice-redact.example.test/",
+        "https://justice-redact.service.justice.gov.uk/",
     )
 
     monkeypatch.setattr(
@@ -416,7 +416,7 @@ def test_send_ready_notification_builds_review_link_and_marks_sent(
             "email": "user@justice.gov.uk",
             "filename": "example.pdf",
             "document_link": (
-                "https://justice-redact.example.test/"
+                "https://justice-redact.service.justice.gov.uk/"
                 "review?documentId=document%2F123"
             ),
         }

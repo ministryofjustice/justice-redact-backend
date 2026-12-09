@@ -16,7 +16,7 @@ spec:
   # dynamic: default-non-prod for dev/staging, default for prod
   ingressClassName: ${INGRESS_CLASS}
   rules:
-    - host: ${NAMESPACE}.apps.live.cloud-platform.service.justice.gov.uk
+    - host: ${BACKEND_INGRESS_HOST}
       http:
         paths:
           # Capture group (/|$)(.*) required for the rewrite-target /$2 annotation to work
