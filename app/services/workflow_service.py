@@ -109,4 +109,9 @@ def build_workflow_response(document: dict) -> dict:
         "currentRedactionRunId": document.get("currentRedactionRunId"),
         "preferredPage": navigation.preferred_page,
         "allowedPages": allowed_pages,
+        **(
+            {"resumeExpiresAt": document["resumeExpiresAt"]}
+            if "resumeExpiresAt" in document
+            else {}
+        ),
     }

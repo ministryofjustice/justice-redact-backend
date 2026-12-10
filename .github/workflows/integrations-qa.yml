@@ -115,12 +115,23 @@ jobs:
           export IMAGE="${REGISTRY}/${REPOSITORY}:python-${IMAGE_TAG}"
           export SERVICE_ACCOUNT="justice-redact-dev"
           export INGRESS_CLASS="default-non-prod"
+
+          # Match the standard non-production deployment configuration.
+          : "${NAMESPACE:?QA deployment namespace is required}"
+          export BACKEND_INGRESS_HOST="${NAMESPACE}.apps.live.cloud-platform.service.justice.gov.uk"
+          export AUTH_FRONTEND_BASE_URL="https://${BACKEND_INGRESS_HOST}"
           export MIGRATION_ID="qa-${GITHUB_SHA:0:12}-${GITHUB_RUN_ATTEMPT}"
 
           envsubst < deployments/templates/deployment.yml > k8s/app/deployment.yml
           envsubst < deployments/templates/worker-deployment.yml > k8s/app/worker-deployment.yml
           envsubst < deployments/templates/service.yml > k8s/app/service.yml
           envsubst < deployments/templates/ingress.yml > k8s/app/ingress.yml
+
+          # Fail deployment if required routing or authentication
+          # configuration was not correctly substituted.
+          grep -Fqx "    - host: ${BACKEND_INGRESS_HOST}" k8s/app/ingress.yml
+          grep -Fq "value: \"${AUTH_FRONTEND_BASE_URL}\"" k8s/app/deployment.yml
+          grep -Fq "value: \"${AUTH_FRONTEND_BASE_URL}\"" k8s/app/worker-deployment.yml
           envsubst < deployments/templates/migration-job.yml > k8s/migration-job.yml
           envsubst < deployments/templates/hpa.yml > k8s/app/hpa.yml
           envsubst < deployments/templates/worker-hpa.yml > k8s/app/worker-hpa.yml
