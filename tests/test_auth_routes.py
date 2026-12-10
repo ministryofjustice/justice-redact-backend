@@ -18,6 +18,12 @@ from app.services.auth_service import (
 async def test_request_verification_sends_email_and_sets_browser_cookie(
     monkeypatch,
 ):
+    monkeypatch.setattr(
+        auth.settings,
+        "auth_frontend_base_url",
+        "https://justice-redact.service.justice.gov.uk/",
+    )
+
     challenge = VerificationChallenge(
         verification_id="verification-123",
         email="user@justice.gov.uk",
@@ -72,7 +78,10 @@ async def test_request_verification_sends_email_and_sets_browser_cookie(
 
     assert captured["email"] == ("user@justice.gov.uk")
 
-    assert "#token=email-secret" in captured["link"]
+    assert captured["link"] == (
+        "https://justice-redact.service.justice.gov.uk/"
+        "confirm-email#token=email-secret"
+    )
 
     cookie = response.headers["set-cookie"]
 

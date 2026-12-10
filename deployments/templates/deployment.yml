@@ -145,7 +145,7 @@ spec:
                   key: verification_template_id
 
             - name: AUTH_FRONTEND_BASE_URL
-              value: "https://${NAMESPACE}.apps.live.cloud-platform.service.justice.gov.uk"
+              value: "${AUTH_FRONTEND_BASE_URL}"
 
             - name: AUTH_COOKIE_SECURE
               value: "true"

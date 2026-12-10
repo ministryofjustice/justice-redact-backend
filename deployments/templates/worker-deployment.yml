@@ -120,7 +120,7 @@ spec:
                   key: document_ready_template_id
 
             - name: AUTH_FRONTEND_BASE_URL
-              value: "https://${NAMESPACE}.apps.live.cloud-platform.service.justice.gov.uk"
+              value: "${AUTH_FRONTEND_BASE_URL}"
 
             - name: AP_COMPREHEND_ROLE_ARN
               value: "arn:aws:iam::593291632749:role/alpha_app_justice-redact-backend"
