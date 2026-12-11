@@ -4,6 +4,8 @@ from datetime import (
     timezone,
 )
 
+from unittest.mock import Mock
+
 import pytest
 
 from app.services import auth_service
@@ -61,6 +63,17 @@ def test_create_verification_challenge_persists_only_hashes(
         "justice.gov.uk",
     )
 
+    monkeypatch.setattr(
+        auth_service,
+        "get_access_enabled_user_by_email",
+        Mock(
+            return_value={
+                "userId": "user-123",
+                "email": "user@justice.gov.uk",
+            }
+        ),
+    )
+
     generated_tokens = iter(
         [
             "raw-email-token",
@@ -109,6 +122,10 @@ def test_create_verification_challenge_persists_only_hashes(
         now=now,
     )
 
+    auth_service.get_access_enabled_user_by_email.assert_called_once_with(
+        "user@justice.gov.uk"
+    )
+
     assert result.verification_id == "verification-123"
 
     assert result.email == "user@justice.gov.uk"
@@ -135,6 +152,17 @@ def test_verification_challenge_expires_at_next_uk_midnight(
         auth_service.settings,
         "auth_allowed_email_domains",
         "justice.gov.uk",
+    )
+
+    monkeypatch.setattr(
+        auth_service,
+        "get_access_enabled_user_by_email",
+        Mock(
+            return_value={
+                "userId": "user-123",
+                "email": "user@justice.gov.uk",
+            }
+        ),
     )
 
     generated_tokens = iter(
@@ -273,6 +301,17 @@ def test_verification_challenge_expiry_handles_gmt(
         auth_service.settings,
         "auth_allowed_email_domains",
         "justice.gov.uk",
+    )
+
+    monkeypatch.setattr(
+        auth_service,
+        "get_access_enabled_user_by_email",
+        Mock(
+            return_value={
+                "userId": "user-123",
+                "email": "user@justice.gov.uk",
+            }
+        ),
     )
 
     generated_tokens = iter(
@@ -451,3 +490,92 @@ def test_verify_email_token_rejects_user_without_access(
             "email-token",
             "browser-token",
         )
+
+
+
+def test_create_verification_challenge_rejects_ineligible_email(
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        auth_service.settings,
+        "auth_allowed_email_domains",
+        "justice.gov.uk",
+    )
+
+    lookup = Mock(return_value=None)
+    generate_token = Mock()
+    persist_verification = Mock()
+
+    monkeypatch.setattr(
+        auth_service,
+        "get_access_enabled_user_by_email",
+        lookup,
+    )
+    monkeypatch.setattr(
+        auth_service.secrets,
+        "token_urlsafe",
+        generate_token,
+    )
+    monkeypatch.setattr(
+        auth_service,
+        "create_email_verification",
+        persist_verification,
+    )
+
+    with pytest.raises(auth_service.AccessNotEnabledError):
+        auth_service.create_verification_challenge(
+            "  NOT-IN-COHORT@JUSTICE.GOV.UK  "
+        )
+
+    lookup.assert_called_once_with(
+        "not-in-cohort@justice.gov.uk"
+    )
+    generate_token.assert_not_called()
+    persist_verification.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "email",
+    [
+        "",
+        "not-an-email",
+        "user@example.com",
+        "user@notjustice.gov.uk",
+    ],
+)
+def test_invalid_email_is_rejected_before_eligibility_lookup(
+    monkeypatch,
+    email,
+):
+    monkeypatch.setattr(
+        auth_service.settings,
+        "auth_allowed_email_domains",
+        "justice.gov.uk",
+    )
+
+    lookup = Mock()
+    generate_token = Mock()
+    persist_verification = Mock()
+
+    monkeypatch.setattr(
+        auth_service,
+        "get_access_enabled_user_by_email",
+        lookup,
+    )
+    monkeypatch.setattr(
+        auth_service.secrets,
+        "token_urlsafe",
+        generate_token,
+    )
+    monkeypatch.setattr(
+        auth_service,
+        "create_email_verification",
+        persist_verification,
+    )
+
+    with pytest.raises(ValueError):
+        auth_service.create_verification_challenge(email)
+
+    lookup.assert_not_called()
+    generate_token.assert_not_called()
+    persist_verification.assert_not_called()

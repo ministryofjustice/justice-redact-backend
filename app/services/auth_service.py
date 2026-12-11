@@ -16,6 +16,7 @@ from app.core.settings import settings
 from app.services.auth_store import (
     consume_verification_and_create_session,
     create_email_verification,
+    get_access_enabled_user_by_email,
     get_user_for_session,
 )
 
@@ -151,6 +152,9 @@ def create_verification_challenge(
     current_time = now or _utc_now()
 
     normalised_email = normalise_and_validate_email(email)
+
+    if get_access_enabled_user_by_email(normalised_email) is None:
+        raise AccessNotEnabledError
 
     raw_email_token = secrets.token_urlsafe(32)
     raw_browser_token = secrets.token_urlsafe(32)
