@@ -119,6 +119,7 @@ jobs:
           # Match the standard non-production deployment configuration.
           : "${NAMESPACE:?QA deployment namespace is required}"
           export BACKEND_INGRESS_HOST="${NAMESPACE}.apps.live.cloud-platform.service.justice.gov.uk"
+          export CUSTOM_INGRESS_HOST="${BACKEND_INGRESS_HOST}"
           export AUTH_FRONTEND_BASE_URL="https://${BACKEND_INGRESS_HOST}"
           export MIGRATION_ID="qa-${GITHUB_SHA:0:12}-${GITHUB_RUN_ATTEMPT}"
 
