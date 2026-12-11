@@ -17,6 +17,11 @@ def _normalise_to_utc(value: datetime) -> datetime:
     return value.astimezone(timezone.utc)
 
 
+def get_document_resume_expiry(created_at: datetime) -> datetime:
+    """Return the authoritative document reaccess deadline in UTC."""
+    return _normalise_to_utc(created_at) + DOCUMENT_RESUME_LIFETIME
+
+
 def document_to_dict(document: Document) -> dict:
     return {
         "documentId": document.document_id,
@@ -46,6 +51,11 @@ def document_to_dict(document: Document) -> dict:
         "subjectPrisonNumber": document.subject_prison_number,
         "otherPhrases": document.other_phrases,
         "createdAt": document.created_at.isoformat() if document.created_at else None,
+        "resumeExpiresAt": (
+            get_document_resume_expiry(document.created_at).isoformat()
+            if document.created_at is not None
+            else None
+        ),
         "updatedAt": document.updated_at.isoformat() if document.updated_at else None,
         "processingStartedAt": (
             document.processing_started_at.isoformat()
@@ -143,8 +153,7 @@ def get_document_for_user_or_404(
                 detail="Document not found",
             )
 
-        created_at = _normalise_to_utc(document.created_at)
-        expires_at = created_at + DOCUMENT_RESUME_LIFETIME
+        expires_at = get_document_resume_expiry(document.created_at)
 
         if datetime.now(timezone.utc) >= expires_at:
             raise HTTPException(
