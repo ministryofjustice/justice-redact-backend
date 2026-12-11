@@ -27,3 +27,14 @@ spec:
                 name: justice-redact-backend-service
                 port:
                   number: 80
+    - host: ${CUSTOM_INGRESS_HOST}
+      http:
+        paths:
+          # Capture group (/|$)(.*) required for the rewrite-target /$2 annotation to work
+          - path: /api(/|$)(.*)
+            pathType: ImplementationSpecific
+            backend:
+              service:
+                name: justice-redact-backend-service
+                port:
+                  number: 80
