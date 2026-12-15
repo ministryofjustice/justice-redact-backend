@@ -32,6 +32,8 @@ router = APIRouter(
     tags=["auth"],
 )
 
+ACCESS_NOT_ENABLED_DETAIL = "You cannot use Justice Redact yet"
+
 
 def _verification_link(
     token: str,
@@ -63,6 +65,11 @@ async def request_verification(
 ):
     try:
         challenge = create_verification_challenge(request.email)
+    except AccessNotEnabledError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=ACCESS_NOT_ENABLED_DETAIL,
+        ) from exc
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -131,7 +138,7 @@ async def verify_email(
     except AccessNotEnabledError as exc:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="You cannot use Justice Redact yet",
+            detail=ACCESS_NOT_ENABLED_DETAIL,
         ) from exc
     except ConfirmationLinkDidNotWorkError:
         raise HTTPException(
