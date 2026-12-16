@@ -3,9 +3,13 @@ from datetime import (
     timezone,
 )
 
+from unittest.mock import Mock
+
 import pytest
+from fastapi import HTTPException, Response
 
 from app.api.routers import auth
+from app.services import auth_service
 from app.services.auth_service import (
     AccessNotEnabledError,
     AuthenticatedUser,
@@ -247,3 +251,143 @@ async def test_me_returns_authenticated_user():
         "userId": "user-123",
         "email": "user@justice.gov.uk",
     }
+
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "email, expected_status, expected_detail",
+    [
+        (
+            "not-in-cohort@justice.gov.uk",
+            403,
+            "You cannot use Justice Redact yet",
+        ),
+        (
+            "user@example.com",
+            400,
+            "Enter an approved Justice email address",
+        ),
+    ],
+)
+async def test_request_verification_rejection_has_no_side_effects(
+    monkeypatch,
+    email,
+    expected_status,
+    expected_detail,
+):
+    monkeypatch.setattr(
+        auth_service.settings,
+        "auth_allowed_email_domains",
+        "justice.gov.uk",
+    )
+
+    lookup = Mock(return_value=None)
+    generate_token = Mock()
+    persist_verification = Mock()
+    send_email = Mock()
+
+    monkeypatch.setattr(
+        auth_service,
+        "get_access_enabled_user_by_email",
+        lookup,
+    )
+    monkeypatch.setattr(
+        auth_service.secrets,
+        "token_urlsafe",
+        generate_token,
+    )
+    monkeypatch.setattr(
+        auth_service,
+        "create_email_verification",
+        persist_verification,
+    )
+    monkeypatch.setattr(
+        auth,
+        "send_verification_email",
+        send_email,
+    )
+
+    response = Response()
+
+    with pytest.raises(HTTPException) as exc_info:
+        await auth.request_verification(
+            auth.RequestVerificationRequest(email=email),
+            response,
+        )
+
+    assert exc_info.value.status_code == expected_status
+    assert exc_info.value.detail == expected_detail
+
+    if expected_status == 403:
+        lookup.assert_called_once_with(email)
+    else:
+        lookup.assert_not_called()
+
+    generate_token.assert_not_called()
+    persist_verification.assert_not_called()
+    send_email.assert_not_called()
+
+    assert "set-cookie" not in response.headers
+
+
+@pytest.mark.anyio
+async def test_request_verification_database_failure_does_not_send_email(
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        auth_service.settings,
+        "auth_allowed_email_domains",
+        "justice.gov.uk",
+    )
+
+    lookup = Mock(
+        side_effect=RuntimeError("Database unavailable")
+    )
+    generate_token = Mock()
+    persist_verification = Mock()
+    send_email = Mock()
+
+    monkeypatch.setattr(
+        auth_service,
+        "get_access_enabled_user_by_email",
+        lookup,
+    )
+    monkeypatch.setattr(
+        auth_service.secrets,
+        "token_urlsafe",
+        generate_token,
+    )
+    monkeypatch.setattr(
+        auth_service,
+        "create_email_verification",
+        persist_verification,
+    )
+    monkeypatch.setattr(
+        auth,
+        "send_verification_email",
+        send_email,
+    )
+
+    response = Response()
+
+    with pytest.raises(
+        RuntimeError,
+        match="Database unavailable",
+    ):
+        await auth.request_verification(
+            auth.RequestVerificationRequest(
+                email="user@justice.gov.uk"
+            ),
+            response,
+        )
+
+    lookup.assert_called_once_with(
+        "user@justice.gov.uk"
+    )
+
+    generate_token.assert_not_called()
+    persist_verification.assert_not_called()
+    send_email.assert_not_called()
+
+    assert "set-cookie" not in response.headers
