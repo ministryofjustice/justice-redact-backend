@@ -324,3 +324,44 @@ def test_consume_verification_rejects_user_not_in_cohort(
         assert verification.consumed_at is not None
 
         assert session.query(UserSession).count() == 0
+
+
+
+def test_get_access_enabled_user_by_email_checks_cohort(
+    monkeypatch,
+):
+    test_session_local = install_auth_store_test_database(
+        monkeypatch
+    )
+
+    with test_session_local() as session:
+        session.add_all(
+            [
+                User(
+                    user_id="enabled-user",
+                    email="enabled@justice.gov.uk",
+                    access_enabled=True,
+                ),
+                User(
+                    user_id="disabled-user",
+                    email="disabled@justice.gov.uk",
+                    access_enabled=False,
+                ),
+            ]
+        )
+        session.commit()
+
+    assert auth_store.get_access_enabled_user_by_email(
+        "enabled@justice.gov.uk"
+    ) == {
+        "userId": "enabled-user",
+        "email": "enabled@justice.gov.uk",
+    }
+
+    assert auth_store.get_access_enabled_user_by_email(
+        "disabled@justice.gov.uk"
+    ) is None
+
+    assert auth_store.get_access_enabled_user_by_email(
+        "not-in-cohort@justice.gov.uk"
+    ) is None

@@ -57,7 +57,7 @@ jobs:
       - name: Log into ECR
         uses: aws-actions/amazon-ecr-login@d539f0932e70871a027e9d5a9d8fc38589180a64 # v2
         id: login-ecr
-      
+
       # 4. Obtain short-lived GitHub token for justice-redact dependency
       - name: Obtain Octo STS Token
         uses: octo-sts/action@6177b4481c00308b3839969c3eca88c96a91775f
@@ -92,6 +92,11 @@ jobs:
           export IMAGE="${REGISTRY}/${REPOSITORY}:python-${IMAGE_TAG}"
           export SERVICE_ACCOUNT="justice-redact-${ENVIRONMENT}"
           export MIGRATION_ID="${GITHUB_SHA:0:12}-${GITHUB_RUN_ATTEMPT}"
+          export MIN_REPLICAS="${MIN_REPLICAS}"
+          export MAX_REPLICAS="${MAX_REPLICAS}"
+
+          : "${MIN_REPLICAS:?MIN_REPLICAS is required}"
+          : "${MAX_REPLICAS:?MAX_REPLICAS is required}"
 
           if [ "${ENVIRONMENT}" = "prod" ]; then
             export INGRESS_CLASS="default"
@@ -120,17 +125,19 @@ jobs:
           envsubst '$NAMESPACE' < deployments/templates/fluent-bit-configmap.yml > k8s/app/fluent-bit-configmap.yml
           envsubst '$NAMESPACE' < deployments/templates/worker-fluent-bit-configmap.yml > k8s/app/worker-fluent-bit-configmap.yml
 
-          # Analytical Platform data extractor — enabled for dev and staging.
+          # Analytical Platform data extractor — enabled for dev, staging & prod.
           # Production remains disabled until its AP data-export configuration is provisioned.
-          if [ "${ENVIRONMENT}" = "dev" ] || [ "${ENVIRONMENT}" = "staging" ]; then
+          if [ "${ENVIRONMENT}" = "dev" ] || [ "${ENVIRONMENT}" = "staging" ] || [ "${ENVIRONMENT}" = "prod" ]; then
             envsubst < deployments/templates/data-extractor-job.yml > k8s/app/data-extractor-job.yml
           fi
-          
+
         env:
           REGISTRY: ${{ steps.login-ecr.outputs.registry }}
           REPOSITORY: ${{ vars.ECR_REPOSITORY }}
           IMAGE_TAG: ${{ github.sha }}
           KUBE_NAMESPACE: ${{ secrets.KUBE_NAMESPACE }}
+          MIN_REPLICAS: ${{ vars.MIN_REPLICAS }}
+          MAX_REPLICAS: ${{ vars.MAX_REPLICAS }}
 
       - name: Authenticate to the cluster
         env:
