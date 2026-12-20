@@ -12,16 +12,66 @@ ImageAreaNumber = Annotated[
 ]
 
 
+REVIEW_OFFSET_ENCODING = "utf16-v1"
+MAX_TEXT_OFFSET = 9_007_199_254_740_991
+
+TextStartOffset = Annotated[
+    int,
+    Field(strict=True, ge=0, le=MAX_TEXT_OFFSET),
+]
+
+TextEndOffset = Annotated[
+    int,
+    Field(strict=True, gt=0, le=MAX_TEXT_OFFSET),
+]
+
+
+def validate_utf16_decision_range(
+    start: int,
+    end: int,
+    text: str,
+) -> None:
+    if end <= start:
+        raise ValueError("INVALID_TEXT_DECISION_RANGE")
+
+    try:
+        utf16_length = (
+            len(text.encode("utf-16-le")) // 2
+        )
+    except UnicodeEncodeError:
+        raise ValueError(
+            "INVALID_TEXT_DECISION_UNICODE"
+        ) from None
+
+    if utf16_length != end - start:
+        raise ValueError(
+            "TEXT_DECISION_UTF16_LENGTH_MISMATCH"
+        )
+
+
 class TextRedactionDecision(BaseModel):
     kind: Literal["text"]
     pageNumber: int
     itemId: str
-    start: int
-    end: int
+    start: TextStartOffset
+    end: TextEndOffset
     text: str
     action: Literal["redact"]
     source: Literal["manual"]
     redactionGroupId: str | None = None
+
+    offsetEncoding: Literal["utf16-v1"] | None = None
+
+    @model_validator(mode="after")
+    def validate_text_range(self):
+        if self.offsetEncoding == REVIEW_OFFSET_ENCODING:
+            validate_utf16_decision_range(
+                self.start,
+                self.end,
+                self.text,
+            )
+
+        return self
 
 
 class TableRedactionDecision(BaseModel):
@@ -29,12 +79,25 @@ class TableRedactionDecision(BaseModel):
     pageNumber: int
     tableId: str
     cellId: str
-    start: int
-    end: int
+    start: TextStartOffset
+    end: TextEndOffset
     text: str
     action: Literal["redact"]
     source: Literal["manual"]
     redactionGroupId: str | None = None
+
+    offsetEncoding: Literal["utf16-v1"] | None = None
+
+    @model_validator(mode="after")
+    def validate_text_range(self):
+        if self.offsetEncoding == REVIEW_OFFSET_ENCODING:
+            validate_utf16_decision_range(
+                self.start,
+                self.end,
+                self.text,
+            )
+
+        return self
 
 
 class ImageRedactionDecision(BaseModel):
@@ -102,10 +165,27 @@ RedactionDecision = (
 )
 
 
+def require_versioned_text_decisions(decisions) -> None:
+    for decision in decisions:
+        if isinstance(
+            decision,
+            (TextRedactionDecision, TableRedactionDecision),
+        ):
+            if decision.offsetEncoding != REVIEW_OFFSET_ENCODING:
+                raise ValueError(
+                    "UNVERSIONED_TEXT_REDACTION_DECISION"
+                )
+
+
 class ApplyRedactionsRequest(BaseModel):
     documentId: str
     decisions: list[RedactionDecision]
     expectedRevision: int
+
+    @model_validator(mode="after")
+    def validate_offset_contract(self):
+        require_versioned_text_decisions(self.decisions)
+        return self
 
 
 class SaveRedactionDecisionsRequest(BaseModel):
@@ -113,3 +193,8 @@ class SaveRedactionDecisionsRequest(BaseModel):
     decisions: list[RedactionDecision]
     expectedRevision: int
     imageAreaCounters: dict[str, ImageAreaNumber] | None = None
+
+    @model_validator(mode="after")
+    def validate_offset_contract(self):
+        require_versioned_text_decisions(self.decisions)
+        return self

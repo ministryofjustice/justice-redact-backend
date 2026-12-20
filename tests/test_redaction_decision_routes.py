@@ -171,6 +171,7 @@ async def test_apply_redactions_queues_redaction_run(
         decisions=[
             {
                 "kind": "text",
+                "offsetEncoding": "utf16-v1",
                 "pageNumber": 1,
                 "itemId": "item-1",
                 "start": 0,
@@ -241,6 +242,7 @@ async def test_apply_redactions_returns_503_when_sqs_enqueue_fails(
         decisions=[
             {
                 "kind": "text",
+                "offsetEncoding": "utf16-v1",
                 "pageNumber": 1,
                 "itemId": "item-1",
                 "start": 0,
@@ -304,6 +306,7 @@ async def test_apply_redactions_returns_409_when_run_is_superseded_during_enqueu
         decisions=[
             {
                 "kind": "text",
+                "offsetEncoding": "utf16-v1",
                 "pageNumber": 1,
                 "itemId": "item-1",
                 "start": 0,

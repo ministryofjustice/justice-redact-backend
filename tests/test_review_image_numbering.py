@@ -195,6 +195,7 @@ def setup_review_chunks(monkeypatch, *, numbered):
             chunks,
             job_id,
             claim_id,
+            None,  # Legacy manifest without heading profile.
         ),
     )
 

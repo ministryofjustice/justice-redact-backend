@@ -413,7 +413,7 @@ wheels = [
 [[package]]
 name = "justice-redact"
 version = "0.1.0"
-source = { git = "https://github.com/moj-analytical-services/justice-redact.git?rev=320579dcd8adadc026eb31ccb023cd9f5998a85a#320579dcd8adadc026eb31ccb023cd9f5998a85a" }
+source = { git = "https://github.com/moj-analytical-services/justice-redact.git?rev=c184f7b2f8e496dd8e03bd721bcc71853a037d2c#c184f7b2f8e496dd8e03bd721bcc71853a037d2c" }
 dependencies = [
     { name = "boto3" },
     { name = "click" },
@@ -459,7 +459,7 @@ requires-dist = [
     { name = "alembic", specifier = ">=1.16,<2" },
     { name = "boto3", specifier = "==1.43.6" },
     { name = "fastapi" },
-    { name = "justice-redact", git = "https://github.com/moj-analytical-services/justice-redact.git?rev=320579dcd8adadc026eb31ccb023cd9f5998a85a" },
+    { name = "justice-redact", git = "https://github.com/moj-analytical-services/justice-redact.git?rev=c184f7b2f8e496dd8e03bd721bcc71853a037d2c" },
     { name = "notifications-python-client", specifier = ">=12.2.0" },
     { name = "psycopg", extras = ["binary"] },
     { name = "pydantic" },

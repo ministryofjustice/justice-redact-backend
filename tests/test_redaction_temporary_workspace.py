@@ -103,6 +103,9 @@ def test_private_pdf_workspace_is_cleaned(
         redaction_service,
         "download_json_from_s3",
         lambda key: {
+            "sourceBinding": _fixture_source_binding(
+                'document-123'
+            ),
             "chunks": [],
             "totalPages": 1,
         },
@@ -214,6 +217,7 @@ def test_private_pdf_workspace_is_cleaned(
                     [
                         TextRedactionDecision(
                             kind="text",
+                            offsetEncoding="utf16-v1",
                             pageNumber=1,
                             itemId="synthetic-item",
                             start=0,
@@ -289,3 +293,26 @@ def test_private_pdf_workspace_is_cleaned(
     assert not list(
         tmp_path.glob(".jr-redaction-*")
     )
+
+
+def _fixture_source_binding(document_id):
+    """Independently construct the expected test source binding."""
+
+    import hashlib
+
+    import pymupdf
+
+    return {
+        "version": "rawdict-source-v1",
+        "documentId": document_id,
+        "sha256": hashlib.sha256(
+            b"SYNTHETIC_SOURCE"
+        ).hexdigest(),
+        "pymupdfVersion": str(pymupdf.VersionBind),
+        "mupdfVersion": str(pymupdf.VersionFitz),
+        "rawdictFlags": (
+            pymupdf.TEXTFLAGS_RAWDICT
+            & ~pymupdf.TEXT_PRESERVE_IMAGES
+        ),
+        "smallGlyphHeights": True,
+    }
