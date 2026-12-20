@@ -1,17 +1,30 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-from app.logging_config import logger
-from app.services.document_store import get_document_for_user_or_404
+from app.services.document_store import (
+    get_document_for_user_or_404,
+)
+from app.services.review_asset_integrity import (
+    validate_published_review_result,
+)
 from app.services.review_data_service import (
     get_review_pages,
     get_review_search_pages,
 )
-from app.services.review_result_store import get_review_result
+from app.services.review_result_store import (
+    get_review_result,
+)
+from app.services.review_retrieval_errors import (
+    REVIEW_RETRIEVAL_ERRORS,
+    raise_review_retrieval_error,
+)
 from app.api.dependencies.auth import get_current_user
 from app.services.auth_service import AuthenticatedUser
 
 
-router = APIRouter(prefix="/documents", tags=["review"])
+router = APIRouter(
+    prefix="/documents",
+    tags=["review"],
+)
 
 MAX_REVIEW_PAGE_RANGE = 50
 
@@ -21,27 +34,27 @@ async def get_document_review(
     document_id: str,
     current_user: AuthenticatedUser = Depends(get_current_user),
 ):
-    get_document_for_user_or_404(
+    document = get_document_for_user_or_404(
         document_id,
         current_user.user_id,
     )
 
-    review_result = get_review_result(document_id)
+    try:
+        result = get_review_result(document_id)
 
-    if review_result is None:
-        logger.warning(
-            "document_review_not_found",
-            extra={
-                "event": "document_review_not_found",
-                "document_id": document_id,
-            },
-        )
-        raise HTTPException(
-            status_code=404,
-            detail="Processed review data not found",
+        validate_published_review_result(
+            result,
+            document_id=document_id,
         )
 
-    return review_result
+        return result
+
+    except REVIEW_RETRIEVAL_ERRORS as exc:
+        raise_review_retrieval_error(
+            exc,
+            document_id=document_id,
+            document_status=document.get("status"),
+        )
 
 
 @router.get("/{document_id}/review/pages")
@@ -59,7 +72,7 @@ async def get_document_review_pages(
     ),
     current_user: AuthenticatedUser = Depends(get_current_user),
 ):
-    get_document_for_user_or_404(
+    document = get_document_for_user_or_404(
         document_id,
         current_user.user_id,
     )
@@ -82,11 +95,19 @@ async def get_document_review_pages(
             ),
         )
 
-    pages = get_review_pages(
-        document_id=document_id,
-        page_start=page_start,
-        page_end=page_end,
-    )
+    try:
+        pages = get_review_pages(
+            document_id=document_id,
+            page_start=page_start,
+            page_end=page_end,
+        )
+
+    except REVIEW_RETRIEVAL_ERRORS as exc:
+        raise_review_retrieval_error(
+            exc,
+            document_id=document_id,
+            document_status=document.get("status"),
+        )
 
     return {
         "pageStart": page_start,
@@ -100,15 +121,21 @@ async def get_document_review_search(
     document_id: str,
     current_user: AuthenticatedUser = Depends(get_current_user),
 ):
-    get_document_for_user_or_404(
+    document = get_document_for_user_or_404(
         document_id,
         current_user.user_id,
     )
 
-    pages = get_review_search_pages(
-        document_id=document_id,
-    )
+    try:
+        pages = get_review_search_pages(
+            document_id=document_id,
+        )
 
-    return {
-        "pages": pages,
-    }
+    except REVIEW_RETRIEVAL_ERRORS as exc:
+        raise_review_retrieval_error(
+            exc,
+            document_id=document_id,
+            document_status=document.get("status"),
+        )
+
+    return {"pages": pages}
