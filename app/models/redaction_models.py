@@ -64,6 +64,60 @@ class ImageAreaRect(BaseModel):
         return self
 
 
+class PaddedImageAreaRect(BaseModel):
+    """
+    Image-relative Review geometry extending into the drawing padding.
+
+    Preserve the rendered image dimensions at creation so that the
+    original padding distances can be restored after resizing.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+        strict=True,
+        allow_inf_nan=False,
+    )
+
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+
+    drawnWidth: float = Field(gt=0)
+    drawnHeight: float = Field(gt=0)
+
+    @model_validator(mode="after")
+    def validate_drawing(self):
+        # Allow negligible rounding at the 20px boundary.
+        maximum_padding = 20 + 1e-7
+
+        if max(
+            -self.x0 * self.drawnWidth,
+            -self.y0 * self.drawnHeight,
+            (self.x1 - 1) * self.drawnWidth,
+            (self.y1 - 1) * self.drawnHeight,
+        ) > maximum_padding:
+            raise ValueError(
+                "Image redaction exceeds the permitted drawing padding"
+            )
+
+        # The strict image rectangle rejects empty intersections,
+        # reversed coordinates and areas entirely outside the image.
+        self.pdf_rect()
+
+        return self
+
+    def pdf_rect(self) -> ImageAreaRect:
+        """Return the positive intersection with the original image."""
+
+        return ImageAreaRect(
+            x0=max(0.0, self.x0),
+            y0=max(0.0, self.y0),
+            x1=min(1.0, self.x1),
+            y1=min(1.0, self.y1),
+        )
+
+
 class ImageAreaRedactionDecision(BaseModel):
     """One independently persisted partial-image redaction."""
 
@@ -74,9 +128,17 @@ class ImageAreaRedactionDecision(BaseModel):
     imageId: str = Field(min_length=1, max_length=512)
     areaId: str = Field(min_length=1, max_length=128)
     areaNumber: ImageAreaNumber | None = None
-    rect: ImageAreaRect
+    rect: ImageAreaRect | PaddedImageAreaRect
     action: Literal["redact"]
     source: Literal["manual"]
+
+    def pdf_rect(self) -> ImageAreaRect:
+        """Resolve the image-only geometry for PDF application."""
+
+        if isinstance(self.rect, PaddedImageAreaRect):
+            return self.rect.pdf_rect()
+
+        return self.rect
 
     @field_validator("imageId", "areaId")
     @classmethod

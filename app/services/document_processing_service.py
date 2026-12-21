@@ -2,11 +2,21 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 from fractions import Fraction
-import shutil
 import time
+from tempfile import TemporaryDirectory
 import pymupdf
 
 from app.logging_config import logger
+from app.services.document_processing_failures import (
+    ReviewAssetIntegrityError,
+)
+from app.services.review_asset_validation import (
+    validate_review_chunk_pages,
+    validate_generated_image_preview,
+)
+from justice_redact.pdf_handler.validation import (
+    preflight_pdf_compatibility,
+)
 from app.services.document_store import (
     get_document,
     update_document_processing_progress,
@@ -35,6 +45,14 @@ from justice_redact.detection.review import (
 )
 from justice_redact.detection.runtime import build_detection_runtime
 from justice_redact.pdf_handler.images import render_pdf_region_to_png
+
+from app.services.review_asset_integrity import (
+    REVIEW_INTEGRITY_VERSION,
+    file_sha256,
+    json_sha256,
+    validate_review_manifest,
+    validate_stored_review_chunk,
+)
 
 
 PDF_PROCESSING_CHUNK_SIZE = 100
@@ -101,6 +119,44 @@ def assert_processing_active(
         raise DocumentProcessingCancelled(
             "Document processing is no longer authoritative"
         )
+
+
+VALIDATION_OWNERSHIP_CHECK_INTERVAL_SECONDS = 2.0
+
+
+def build_validation_ownership_check(
+    is_processing_active,
+):
+    """
+    Allow frequent cancellation checkpoints without
+    making a database request on every inspected page.
+
+    Authoritative ownership is still checked directly
+    at processing stage boundaries and publication.
+    """
+    next_check_at = None
+
+    def check():
+        nonlocal next_check_at
+
+        now = time.monotonic()
+
+        if (
+            next_check_at is not None
+            and now < next_check_at
+        ):
+            return
+
+        assert_processing_active(
+            is_processing_active
+        )
+
+        next_check_at = (
+            time.monotonic()
+            + VALIDATION_OWNERSHIP_CHECK_INTERVAL_SECONDS
+        )
+
+    return check
 
 
 def _log_stage(
@@ -515,8 +571,22 @@ def process_document_pipeline(
         initial_progress=document["processingProgress"],
     )
 
-    temp_pdf_path = Path("/tmp") / f"{document_id}.pdf"
-    image_preview_dir = Path("/tmp") / "processed" / document_id / "images"
+    temporary_directory = TemporaryDirectory(
+        prefix="jr-processing-",
+    )
+
+    temporary_root = Path(
+        temporary_directory.name
+    )
+
+    temp_pdf_path = temporary_root / "source.pdf"
+    image_preview_dir = temporary_root / "images"
+
+    check_validation_owner = (
+        build_validation_ownership_check(
+            is_processing_active
+        )
+    )
 
     try:
         assert_processing_active(is_processing_active)
@@ -530,6 +600,23 @@ def process_document_pipeline(
 
         _log_stage(
             "download_file_from_s3",
+            document_id,
+            time.perf_counter() - start,
+        )
+
+        start = time.perf_counter()
+
+        preflight_pdf_compatibility(
+            temp_pdf_path,
+            check_active=check_validation_owner,
+        )
+
+        assert_processing_active(
+            is_processing_active
+        )
+
+        _log_stage(
+            "pdf_compatibility_preflight",
             document_id,
             time.perf_counter() - start,
         )
@@ -641,6 +728,8 @@ def process_document_pipeline(
                 other_phrases=other_phrases_list,
                 runtime=detection_runtime,
                 progress_callback=report_chunk_progress,
+                validate_content=True,
+                check_active=check_validation_owner,
             )
 
             _log_memory_snapshot(
@@ -661,6 +750,12 @@ def process_document_pipeline(
                 time.perf_counter() - chunk_start,
                 chunk_index=chunk_index,
                 chunk_count=len(chunks),
+                page_start=page_start,
+                page_end=page_end,
+            )
+
+            validate_review_chunk_pages(
+                chunk_result.get("pages"),
                 page_start=page_start,
                 page_end=page_end,
             )
@@ -739,10 +834,9 @@ def process_document_pipeline(
                     "images",
                     [],
                 ):
-                    bbox = image.get("bbox")
+                    check_validation_owner()
 
-                    if not bbox:
-                        continue
+                    bbox = image["bbox"]
 
                     output_path = image_preview_dir / f"{image['imageId']}.png"
 
@@ -762,6 +856,15 @@ def process_document_pipeline(
                         output_path=output_path,
                     )
 
+                    validate_generated_image_preview(
+                        output_path,
+                        page_number=page["pageNumber"],
+                    )
+
+                    image["previewSha256"] = file_sha256(
+                        output_path
+                    )
+
                     preview_key = processing_claim_preview_image_key(
                         document_id,
                         job_id,
@@ -779,6 +882,20 @@ def process_document_pipeline(
                     image["imageUrl"] = (
                         f"/documents/{document_id}" f"/images/{image['imageId']}.png"
                     )
+
+            validated_image_count = (
+                validate_review_chunk_pages(
+                    chunk_result.get("pages"),
+                    page_start=page_start,
+                    page_end=page_end,
+                    document_id=document_id,
+                )
+            )
+
+            if validated_image_count != chunk["imageCount"]:
+                raise ReviewAssetIntegrityError(
+                    "REVIEW_IMAGE_COUNT_MISMATCH"
+                )
 
             _log_stage(
                 "preview_generation_and_upload_chunk",
@@ -805,6 +922,16 @@ def process_document_pipeline(
             }
 
             start = time.perf_counter()
+
+            chunk["reviewSha256"] = json_sha256(
+                review_chunk
+            )
+
+            validate_stored_review_chunk(
+                review_chunk,
+                chunk,
+                document_id=document_id,
+            )
 
             upload_json_to_s3(
                 review_chunk,
@@ -847,6 +974,17 @@ def process_document_pipeline(
             }
 
             start = time.perf_counter()
+
+            chunk["searchSha256"] = json_sha256(
+                search_chunk
+            )
+
+            validate_stored_review_chunk(
+                search_chunk,
+                chunk,
+                document_id=document_id,
+                search=True,
+            )
 
             upload_json_to_s3(
                 search_chunk,
@@ -900,12 +1038,47 @@ def process_document_pipeline(
                 postprocessor_cache_size=len(detection_runtime.postprocessor_cache),
             )
 
+        if preview_count != total_images:
+            raise ReviewAssetIntegrityError(
+                "REVIEW_PREVIEW_COUNT_MISMATCH"
+            )
+
+        assert_processing_active(
+            is_processing_active
+        )
+
         manifest = {
             "chunkSize": PDF_PROCESSING_CHUNK_SIZE,
             "totalPages": page_count,
             "totalImages": total_images,
+            "chunks": [
+                {
+                    key: value
+                    for key, value in chunk.items()
+                    if key not in {
+                        "reviewSha256",
+                        "searchSha256",
+                    }
+                }
+                for chunk in chunks
+            ],
+        }
+
+        review_manifest = {
+            **manifest,
+            "integrityVersion": REVIEW_INTEGRITY_VERSION,
             "chunks": chunks,
         }
+
+        review_manifest_sha256 = json_sha256(
+            review_manifest
+        )
+
+        validate_review_manifest(
+            review_manifest,
+            total_pages=page_count,
+            expected_sha256=review_manifest_sha256,
+        )
 
         start = time.perf_counter()
 
@@ -923,7 +1096,7 @@ def process_document_pipeline(
         start = time.perf_counter()
 
         upload_json_to_s3(
-            manifest,
+            review_manifest,
             processing_claim_review_manifest_key(document_id, job_id, claim_id),
         )
 
@@ -953,6 +1126,8 @@ def process_document_pipeline(
                 "layout": "claim",
                 "jobId": job_id,
                 "claimId": claim_id,
+                "reviewIntegrityVersion": REVIEW_INTEGRITY_VERSION,
+                "reviewManifestSha256": review_manifest_sha256,
             },
         }
 
@@ -1058,11 +1233,17 @@ def process_document_pipeline(
         raise
 
     finally:
-        temp_pdf_path.unlink(
-            missing_ok=True,
-        )
+        try:
+            temporary_directory.cleanup()
 
-        shutil.rmtree(
-            image_preview_dir.parent,
-            ignore_errors=True,
-        )
+        except OSError as exc:
+            logger.error(
+                "document_processing_temporary_cleanup_failed",
+                extra={
+                    "event": (
+                        "document_processing_temporary_cleanup_failed"
+                    ),
+                    "document_id": document_id,
+                    "error_type": type(exc).__name__,
+                },
+            )

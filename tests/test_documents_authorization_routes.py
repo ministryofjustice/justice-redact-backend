@@ -1,3 +1,4 @@
+import pymupdf
 import pytest
 from fastapi import HTTPException
 
@@ -60,6 +61,8 @@ async def test_image_preview_authorizes_document_before_reading_s3(
 async def test_image_preview_reads_s3_for_owned_document(
     monkeypatch,
 ):
+    png_bytes = _example_png_bytes()
+
     ownership_checks = []
 
     def allow_document(
@@ -88,13 +91,19 @@ async def test_image_preview_reads_s3_for_owned_document(
         "get_review_result",
         lambda document_id: {
             "documentId": document_id,
+            "summary": {
+                "totalPages": 1,
+                "totalFindings": 0,
+            },
+            "pages": [],
+            "findings": [],
         },
     )
 
     monkeypatch.setattr(
         documents,
         "get_object_from_s3",
-        lambda key: b"png-bytes",
+        lambda key: png_bytes,
     )
 
     response = (
@@ -113,7 +122,7 @@ async def test_image_preview_reads_s3_for_owned_document(
         )
     ]
 
-    assert response.body == b"png-bytes"
+    assert response.body == png_bytes
     assert (
         response.media_type
         == "image/png"
@@ -201,6 +210,8 @@ def test_document_status_endpoint_requires_authentication():
 async def test_image_preview_uses_published_processing_job(
     monkeypatch,
 ):
+    png_bytes = _example_png_bytes()
+
     document_id = "document-123"
     job_id = "job-456"
     image_id = "image-123"
@@ -218,6 +229,12 @@ async def test_image_preview_uses_published_processing_job(
         "get_review_result",
         lambda document_id: {
             "documentId": document_id,
+            "summary": {
+                "totalPages": 1,
+                "totalFindings": 0,
+            },
+            "pages": [],
+            "findings": [],
             "processingAssets": {
                 "layout": "job",
                 "jobId": job_id,
@@ -229,7 +246,7 @@ async def test_image_preview_uses_published_processing_job(
 
     def fake_get_object_from_s3(key):
         requested_keys.append(key)
-        return b"png-bytes"
+        return png_bytes
 
     monkeypatch.setattr(
         documents,
@@ -249,7 +266,7 @@ async def test_image_preview_uses_published_processing_job(
         "previews/image-123.png"
     ]
 
-    assert response.body == b"png-bytes"
+    assert response.body == png_bytes
     assert response.media_type == "image/png"
 
 
@@ -325,6 +342,8 @@ async def test_processing_enqueue_cannot_override_cancelled_document(
 async def test_image_preview_uses_published_processing_claim(
     monkeypatch,
 ):
+    png_bytes = _example_png_bytes()
+
     document_id = "document-123"
     job_id = "job-456"
     claim_id = "claim-winning"
@@ -343,6 +362,12 @@ async def test_image_preview_uses_published_processing_claim(
         "get_review_result",
         lambda document_id: {
             "documentId": document_id,
+            "summary": {
+                "totalPages": 1,
+                "totalFindings": 0,
+            },
+            "pages": [],
+            "findings": [],
             "processingAssets": {
                 "layout": "claim",
                 "jobId": job_id,
@@ -355,7 +380,7 @@ async def test_image_preview_uses_published_processing_claim(
 
     def fake_get_object_from_s3(key):
         requested_keys.append(key)
-        return b"png-bytes"
+        return png_bytes
 
     monkeypatch.setattr(
         documents,
@@ -376,7 +401,7 @@ async def test_image_preview_uses_published_processing_claim(
         "previews/image-123.png"
     ]
 
-    assert response.body == b"png-bytes"
+    assert response.body == png_bytes
     assert response.media_type == "image/png"
 
 
@@ -397,6 +422,12 @@ async def test_image_preview_rejects_incomplete_claim_metadata(
         "get_review_result",
         lambda document_id: {
             "documentId": document_id,
+            "summary": {
+                "totalPages": 1,
+                "totalFindings": 0,
+            },
+            "pages": [],
+            "findings": [],
             "processingAssets": {
                 "layout": "claim",
                 "jobId": "job-456",
@@ -421,8 +452,20 @@ async def test_image_preview_rejects_incomplete_claim_metadata(
             current_user=CURRENT_USER,
         )
 
-    assert exc_info.value.status_code == 500
-    assert (
-        exc_info.value.detail
-        == "Invalid processing asset storage metadata"
+    assert exc_info.value.status_code == 409
+    assert exc_info.value.detail["code"] == (
+        "REVIEW_CONTENT_INCOMPLETE"
     )
+
+
+def _example_png_bytes():
+    """Generate a genuine PNG without using document data."""
+    pixmap = pymupdf.Pixmap(
+        pymupdf.csRGB,
+        pymupdf.IRect(0, 0, 4, 4),
+        False,
+    )
+
+    pixmap.clear_with(128)
+
+    return pixmap.tobytes("png")

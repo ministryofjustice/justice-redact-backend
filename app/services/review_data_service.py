@@ -1,3 +1,13 @@
+from app.services.review_asset_integrity import (
+    ReviewPageRangeError,
+    read_review_json,
+    validate_published_review_result,
+    validate_review_manifest,
+    validate_stored_review_chunk,
+)
+from app.services.document_processing_failures import (
+    ReviewAssetIntegrityError,
+)
 from app.services.review_image_numbering import (
     assign_review_image_numbers,
     count_review_images,
@@ -20,51 +30,29 @@ from app.services.s3_service import download_json_from_s3
 def _get_manifest_chunks(
     document_id: str,
 ) -> tuple[list[dict], str | None, str | None]:
-    review_result = get_review_result(document_id)
+    result = get_review_result(document_id)
 
-    if review_result is None:
-        raise LookupError(
-            f"Review result not found for document {document_id}"
-        )
-
-    assets = review_result.get("processingAssets")
-    job_id: str | None = None
-    claim_id: str | None = None
-
-    if assets is None:
-        # Legacy document-level storage.
-        pass
-    elif (
-        isinstance(assets, dict)
-        and assets.get("layout") == "job"
-        and isinstance(assets.get("jobId"), str)
-        and assets["jobId"]
-    ):
-        job_id = assets["jobId"]
-    elif (
-        isinstance(assets, dict)
-        and assets.get("layout") == "claim"
-        and isinstance(assets.get("jobId"), str)
-        and assets["jobId"]
-        and isinstance(assets.get("claimId"), str)
-        and assets["claimId"]
-    ):
-        job_id = assets["jobId"]
-        claim_id = assets["claimId"]
-    else:
-        raise ValueError(
-            "Invalid processing asset storage metadata"
-        )
+    (
+        total_pages,
+        job_id,
+        claim_id,
+        expected_digest,
+    ) = validate_published_review_result(
+        result,
+        document_id=document_id,
+    )
 
     if job_id is None:
         manifest_key = document_review_manifest_key(
             document_id
         )
+
     elif claim_id is None:
         manifest_key = processing_review_manifest_key(
             document_id,
             job_id,
         )
+
     else:
         manifest_key = processing_claim_review_manifest_key(
             document_id,
@@ -72,20 +60,18 @@ def _get_manifest_chunks(
             claim_id,
         )
 
-    manifest = download_json_from_s3(manifest_key)
-    chunks = manifest.get("chunks", [])
-
-    if not isinstance(chunks, list):
-        return [], job_id, claim_id
-
-    return (
-        sorted(
-            chunks,
-            key=lambda chunk: chunk.get("chunkIndex", 0),
-        ),
-        job_id,
-        claim_id,
+    manifest = read_review_json(
+        manifest_key,
+        download=download_json_from_s3,
     )
+
+    chunks = validate_review_manifest(
+        manifest,
+        total_pages=total_pages,
+        expected_sha256=expected_digest,
+    )
+
+    return chunks, job_id, claim_id
 
 
 def _review_chunk_key(
@@ -115,21 +101,41 @@ def _review_chunk_key(
     )
 
 
-def _valid_review_pages(review_chunk: dict) -> list[dict]:
-    return [
-        page
-        for page in review_chunk.get("pages", [])
-        if isinstance(page, dict)
-        and isinstance(page.get("pageNumber"), int)
-    ]
+def _search_chunk_key(
+    document_id: str,
+    chunk_index: int,
+    job_id: str | None,
+    claim_id: str | None,
+) -> str:
+    if job_id is None:
+        return document_review_search_chunk_key(
+            document_id,
+            chunk_index,
+        )
+
+    if claim_id is None:
+        return processing_review_search_chunk_key(
+            document_id,
+            job_id,
+            chunk_index,
+        )
+
+    return processing_claim_review_search_chunk_key(
+        document_id,
+        job_id,
+        claim_id,
+        chunk_index,
+    )
 
 
-def _has_unnumbered_images(pages: list[dict]) -> bool:
+def _has_unnumbered_images(
+    pages: list[dict],
+) -> bool:
     return any(
         type(image.get("imageNumber")) is not int
         or image["imageNumber"] < 1
         for page in pages
-        for image in page.get("images", [])
+        for image in page["images"]
     )
 
 
@@ -139,83 +145,86 @@ def get_review_pages(
     page_start: int,
     page_end: int,
 ) -> list[dict]:
-    """Load the requested pages with stable document-wide image numbers.
+    """Load complete Review pages from overlapping chunks."""
 
-    Newly processed documents require only overlapping review chunks.
+    chunks, job_id, claim_id = _get_manifest_chunks(
+        document_id
+    )
 
-    For legacy chunks missing image numbers, count preceding images
-    using manifest metadata where available, or read preceding review
-    chunks as needed. Retain only counts, not preceding page contents.
-    """
-    pages: list[dict] = []
-    chunks, job_id, claim_id = _get_manifest_chunks(document_id)
+    total_pages = chunks[-1]["pageEnd"]
 
+    if (
+        page_start < 1
+        or page_end < page_start
+        or page_start > total_pages
+    ):
+        raise ReviewPageRangeError(
+            "Invalid Review page range"
+        )
+
+    # Retain compatibility with clients requesting a final
+    # batch extending beyond the document's last page.
+    page_end = min(page_end, total_pages)
+
+    pages = []
     image_counts: dict[int, int] = {}
 
-    def load_chunk(chunk_index: int) -> list[dict]:
-        chunk_key = _review_chunk_key(
+    def load_chunk(chunk: dict) -> list[dict]:
+        key = _review_chunk_key(
             document_id,
-            chunk_index,
+            chunk["chunkIndex"],
             job_id,
             claim_id,
         )
 
-        return _valid_review_pages(
-            download_json_from_s3(chunk_key)
+        payload = read_review_json(
+            key,
+            download=download_json_from_s3,
+        )
+
+        return validate_stored_review_chunk(
+            payload,
+            chunk,
+            document_id=document_id,
         )
 
     def count_chunk_images(chunk: dict) -> int:
-        chunk_index = chunk.get("chunkIndex")
+        index = chunk["chunkIndex"]
 
-        if not isinstance(chunk_index, int):
-            return 0
-
-        if chunk_index in image_counts:
-            return image_counts[chunk_index]
+        if index in image_counts:
+            return image_counts[index]
 
         manifest_count = chunk.get("imageCount")
 
-        if (
-            type(manifest_count) is int
-            and manifest_count >= 0
-        ):
+        if type(manifest_count) is int:
             count = manifest_count
+
         else:
             count = count_review_images(
-                load_chunk(chunk_index)
+                load_chunk(chunk)
             )
 
-        image_counts[chunk_index] = count
+        image_counts[index] = count
 
         return count
 
     for position, chunk in enumerate(chunks):
-        chunk_index = chunk.get("chunkIndex")
-        chunk_page_start = chunk.get("pageStart")
-        chunk_page_end = chunk.get("pageEnd")
-
-        if not isinstance(chunk_index, int):
+        if (
+            chunk["pageEnd"] < page_start
+            or chunk["pageStart"] > page_end
+        ):
             continue
 
-        if not isinstance(chunk_page_start, int):
-            continue
+        chunk_pages = load_chunk(chunk)
 
-        if not isinstance(chunk_page_end, int):
-            continue
-
-        if chunk_page_end < page_start:
-            continue
-
-        if chunk_page_start > page_end:
-            continue
-
-        chunk_pages = load_chunk(chunk_index)
-
-        image_counts[chunk_index] = count_review_images(
-            chunk_pages
+        image_counts[chunk["chunkIndex"]] = (
+            count_review_images(chunk_pages)
         )
 
         if _has_unnumbered_images(chunk_pages):
+            # Versioned chunks have already been checked
+            # for complete and correct image numbering.
+            # Only historical documents reach this branch.
             offset = chunk.get("imageNumberOffset")
 
             if type(offset) is not int or offset < 0:
@@ -235,54 +244,53 @@ def get_review_pages(
             if page_start <= page["pageNumber"] <= page_end
         )
 
-    return sorted(
-        pages,
-        key=lambda page: page["pageNumber"],
+    expected_numbers = list(
+        range(page_start, page_end + 1)
     )
+
+    if [
+        page["pageNumber"]
+        for page in pages
+    ] != expected_numbers:
+        raise ReviewAssetIntegrityError(
+            "REVIEW_PAGE_SEQUENCE_MISMATCH"
+        )
+
+    return pages
 
 
 def get_review_search_pages(
     *,
     document_id: str,
 ) -> list[dict]:
-    """
-    Load compact document-wide data used by Find in document.
-    """
-    pages: list[dict] = []
-    chunks, job_id, claim_id = _get_manifest_chunks(document_id)
+    """Load complete, validated document-wide search data."""
+
+    pages = []
+
+    chunks, job_id, claim_id = _get_manifest_chunks(
+        document_id
+    )
 
     for chunk in chunks:
-        chunk_index = chunk.get("chunkIndex")
+        key = _search_chunk_key(
+            document_id,
+            chunk["chunkIndex"],
+            job_id,
+            claim_id,
+        )
 
-        if not isinstance(chunk_index, int):
-            continue
+        payload = read_review_json(
+            key,
+            download=download_json_from_s3,
+        )
 
-        if job_id is None:
-            chunk_key = document_review_search_chunk_key(
-                document_id,
-                chunk_index,
+        pages.extend(
+            validate_stored_review_chunk(
+                payload,
+                chunk,
+                document_id=document_id,
+                search=True,
             )
-        elif claim_id is None:
-            chunk_key = processing_review_search_chunk_key(
-                document_id,
-                job_id,
-                chunk_index,
-            )
-        else:
-            chunk_key = processing_claim_review_search_chunk_key(
-                document_id,
-                job_id,
-                claim_id,
-                chunk_index,
-            )
+        )
 
-        search_chunk = download_json_from_s3(chunk_key)
-        chunk_pages = search_chunk.get("pages", [])
-
-        if isinstance(chunk_pages, list):
-            pages.extend(chunk_pages)
-
-    return sorted(
-        pages,
-        key=lambda page: page["pageNumber"],
-    )
+    return pages

@@ -31,7 +31,12 @@ def get_object_from_s3(key: str) -> bytes:
         Key=key,
     )
 
-    return response["Body"].read()
+    body = response["Body"]
+
+    try:
+        return body.read()
+    finally:
+        body.close()
 
 
 def object_exists_in_s3(key: str) -> bool:
@@ -55,12 +60,9 @@ def upload_json_to_s3(data: dict, key: str) -> None:
 
 
 def download_json_from_s3(key: str) -> dict:
-    response = s3_client.get_object(
-        Bucket=_BUCKET,
-        Key=key,
+    return json.loads(
+        get_object_from_s3(key)
     )
-
-    return json.loads(response["Body"].read())
 
 
 def delete_s3_prefix(prefix: str) -> None:

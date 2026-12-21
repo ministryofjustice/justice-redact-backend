@@ -31,6 +31,15 @@ from app.services.document_store import request_processing_return_to_subject_det
 from app.api.dependencies.auth import get_current_user
 from app.services.auth_service import AuthenticatedUser
 
+from app.services.review_asset_integrity import (
+    read_review_image,
+    validate_published_review_result,
+)
+from app.services.review_retrieval_errors import (
+    REVIEW_RETRIEVAL_ERRORS,
+    raise_review_retrieval_error,
+)
+
 router = APIRouter(prefix="/documents", tags=["documents"])
 
 
@@ -214,76 +223,63 @@ async def get_document_image_preview(
     image_id: str,
     current_user: AuthenticatedUser = Depends(get_current_user),
 ):
-    get_document_for_user_or_404(
+    document = get_document_for_user_or_404(
         document_id,
         current_user.user_id,
     )
 
-    # Only inspect processing metadata after ownership is verified.
-    review_result = get_review_result(document_id)
-
-    if not isinstance(review_result, dict):
-        raise HTTPException(
-            status_code=404,
-            detail="Processed review data not found",
-        )
-
-    processing_assets = review_result.get("processingAssets")
-
-    if processing_assets is None:
-        # Documents processed before job-specific S3 storage.
-        key = preview_image_key(
-            document_id,
-            image_id,
-        )
-    elif (
-        isinstance(processing_assets, dict)
-        and processing_assets.get("layout") == "job"
-        and isinstance(processing_assets.get("jobId"), str)
-        and processing_assets["jobId"]
-    ):
-        key = processing_preview_image_key(
-            document_id,
-            processing_assets["jobId"],
-            image_id,
-        )
-    elif (
-        isinstance(processing_assets, dict)
-        and processing_assets.get("layout") == "claim"
-        and isinstance(processing_assets.get("jobId"), str)
-        and processing_assets["jobId"]
-        and isinstance(processing_assets.get("claimId"), str)
-        and processing_assets["claimId"]
-    ):
-        key = processing_claim_preview_image_key(
-            document_id,
-            processing_assets["jobId"],
-            processing_assets["claimId"],
-            image_id,
-        )
-    else:
-        raise HTTPException(
-            status_code=500,
-            detail="Invalid processing asset storage metadata",
-        )
-
     try:
-        image_bytes = get_object_from_s3(key)
-    except Exception:
+        result = get_review_result(document_id)
 
-        logger.warning(
-            "document_image_preview_not_found",
-            extra={
-                "event": "document_image_preview_not_found",
-                "document_id": document_id,
-                "image_id": image_id,
-            },
+        (
+            _total_pages,
+            job_id,
+            claim_id,
+            _manifest_digest,
+        ) = validate_published_review_result(
+            result,
+            document_id=document_id,
         )
-        raise HTTPException(status_code=404, detail="Image preview not found")
+
+        if job_id is None:
+            key = preview_image_key(
+                document_id,
+                image_id,
+            )
+
+        elif claim_id is None:
+            key = processing_preview_image_key(
+                document_id,
+                job_id,
+                image_id,
+            )
+
+        else:
+            key = processing_claim_preview_image_key(
+                document_id,
+                job_id,
+                claim_id,
+                image_id,
+            )
+
+        image_bytes = read_review_image(
+            key,
+            download=get_object_from_s3,
+        )
+
+    except REVIEW_RETRIEVAL_ERRORS as exc:
+        raise_review_retrieval_error(
+            exc,
+            document_id=document_id,
+            document_status=document.get("status"),
+        )
 
     return Response(
         content=image_bytes,
         media_type="image/png",
+        headers={
+            "Cache-Control": "private, no-store",
+        },
     )
 
 

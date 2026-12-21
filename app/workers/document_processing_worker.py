@@ -8,6 +8,18 @@ from urllib.parse import quote
 
 from app.logging_config import configure_logging, logger
 from app.core.settings import settings
+from app.services.document_processing_failures import (
+    UNSUPPORTED_PDF_CONTENT,
+    REVIEW_CONTENT_INCOMPLETE,
+    ReviewAssetIntegrityError,
+    get_processing_failure_code,
+)
+from justice_redact.pdf_handler.validation import (
+    UnsupportedPdfContentError,
+)
+from justice_redact.pdf_handler.validation.review_content_audit import (
+    ReviewContentIntegrityError,
+)
 from app.services.document_processing_service import (
     DocumentProcessingCancelled,
     process_document_pipeline,
@@ -230,6 +242,28 @@ def process_sqs_message(message: dict) -> None:
         )
         return
 
+    existing_failure_code = get_processing_failure_code(
+        document["status"],
+        document.get("errorMessage"),
+    )
+
+    if existing_failure_code is not None:
+        logger.info(
+            "document_processing_message_discarded",
+            extra={
+                "event": "document_processing_message_discarded",
+                "reason": "already_failed_validation",
+                "document_id": parsed.document_id,
+                "job_id": parsed.job_id,
+                "failure_code": existing_failure_code,
+            },
+        )
+
+        delete_document_processing_message(
+            receipt_handle=receipt_handle,
+        )
+        return
+
     if document["status"] == "ready_for_review":
         notification_sent = send_ready_notification_if_pending(
             parsed.document_id,
@@ -370,6 +404,76 @@ def process_sqs_message(message: dict) -> None:
                 "document_id": parsed.document_id,
                 "job_id": parsed.job_id,
             },
+        )
+
+        return
+
+    except (
+        UnsupportedPdfContentError,
+        ReviewContentIntegrityError,
+        ReviewAssetIntegrityError,
+    ) as exc:
+        failure_code = (
+            UNSUPPORTED_PDF_CONTENT
+            if isinstance(
+                exc,
+                UnsupportedPdfContentError,
+            )
+            else REVIEW_CONTENT_INCOMPLETE
+        )
+
+        recorded = fail_document_processing_attempt(
+            document_id=parsed.document_id,
+            job_id=parsed.job_id,
+            claim_id=claim_id,
+            terminal=True,
+            failure_code=failure_code,
+        )
+
+        if not recorded:
+            # Ownership changed before the failure could
+            # be persisted. Do not acknowledge a message
+            # belonging to a potentially active claim.
+            logger.warning(
+                "document_processing_validation_failure_not_recorded",
+                extra={
+                    "event": (
+                        "document_processing_validation_failure_not_recorded"
+                    ),
+                    "document_id": parsed.document_id,
+                    "job_id": parsed.job_id,
+                    "failure_code": failure_code,
+                },
+            )
+
+            return
+
+        page_number = getattr(
+            exc,
+            "page_number",
+            None,
+        )
+
+        logger.warning(
+            "document_processing_validation_failed",
+            extra={
+                "event": "document_processing_validation_failed",
+                "document_id": parsed.document_id,
+                "job_id": parsed.job_id,
+                "attempt": receive_count,
+                "terminal": True,
+                "failure_code": failure_code,
+                "error_type": type(exc).__name__,
+                "page_number": (
+                    page_number
+                    if type(page_number) is int
+                    else None
+                ),
+            },
+        )
+
+        delete_document_processing_message(
+            receipt_handle=receipt_handle,
         )
 
         return
