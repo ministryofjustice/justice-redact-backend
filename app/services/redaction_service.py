@@ -183,7 +183,7 @@ def build_pdf_handler_decisions(
                 image_id=decision.imageId,
                 source=decision.source,
                 action=decision.action,
-                rect=decision.rect.model_dump(),
+                rect=decision.pdf_rect().model_dump(),
                 area_id=decision.areaId,
             )
 
