@@ -42,7 +42,9 @@ from app.services.s3_service import (
 )
 from justice_redact.detection.review import (
     detect_for_review_chunk_with_document,
+    serialise_review_findings,
 )
+from justice_redact.detection.document_session import DocumentDetectionSession
 from justice_redact.detection.runtime import build_detection_runtime
 from justice_redact.pdf_handler.images import render_pdf_region_to_png
 
@@ -58,6 +60,7 @@ from app.services.review_asset_integrity import (
 PDF_PROCESSING_CHUNK_SIZE = 100
 PROCESSING_PROGRESS_SETUP_COMPLETE = 1
 PROCESSING_PROGRESS_CHUNKS_COMPLETE = 98
+PROCESSING_PROGRESS_ASSETS_COMPLETE = 70
 
 _CGROUP_MEMORY_CURRENT_PATH = Path("/sys/fs/cgroup/memory.current")
 _CGROUP_MEMORY_PEAK_PATH = Path("/sys/fs/cgroup/memory.peak")
@@ -391,6 +394,7 @@ def calculate_chunk_processing_progress(
     stage: str,
     completed: int,
     total: int,
+    deferred_detection: bool = False,
 ) -> int:
     if total_pages <= 0:
         raise ValueError("total_pages must be greater than 0")
@@ -406,7 +410,14 @@ def calculate_chunk_processing_progress(
 
     stage_progress = Fraction(completed, total)
 
-    if stage == "extraction":
+    if deferred_detection:
+        if stage == "extraction":
+            chunk_progress = stage_progress / 2
+        elif stage == "persistence":
+            chunk_progress = Fraction(1, 2) + (stage_progress / 2)
+        else:
+            raise ValueError(f"Unknown deferred processing progress stage: {stage}")
+    elif stage == "extraction":
         chunk_progress = stage_progress / 3
     elif stage == "detection":
         chunk_progress = Fraction(1, 3) + (stage_progress / 3)
@@ -422,9 +433,11 @@ def calculate_chunk_processing_progress(
         Fraction(completed_pages_before_chunk, 1) + (chunk_page_count * chunk_progress)
     ) / total_pages
 
-    progress_span = (
-        PROCESSING_PROGRESS_CHUNKS_COMPLETE - PROCESSING_PROGRESS_SETUP_COMPLETE
+    end_progress = (
+        PROCESSING_PROGRESS_ASSETS_COMPLETE if deferred_detection
+        else PROCESSING_PROGRESS_CHUNKS_COMPLETE
     )
+    progress_span = end_progress - PROCESSING_PROGRESS_SETUP_COMPLETE
 
     progress = PROCESSING_PROGRESS_SETUP_COMPLETE + int(
         progress_span * document_work_progress
@@ -432,7 +445,7 @@ def calculate_chunk_processing_progress(
 
     return min(
         progress,
-        PROCESSING_PROGRESS_CHUNKS_COMPLETE,
+        end_progress,
     )
 
 
@@ -669,6 +682,11 @@ def process_document_pipeline(
             PROCESSING_PROGRESS_SETUP_COMPLETE,
         )
 
+        detection_session = DocumentDetectionSession(
+            runtime=detection_runtime,
+            total_page_count=page_count,
+            max_core_pages=PDF_PROCESSING_CHUNK_SIZE,
+        )
         combined_findings = []
         total_text_items = 0
 
@@ -701,6 +719,7 @@ def process_document_pipeline(
                     stage=stage,
                     completed=completed,
                     total=total,
+                    deferred_detection=True,
                 )
 
                 progress_reporter.report(progress)
@@ -730,10 +749,11 @@ def process_document_pipeline(
                 progress_callback=report_chunk_progress,
                 validate_content=True,
                 check_active=check_validation_owner,
+                detection_session=detection_session,
             )
 
             _log_memory_snapshot(
-                point="after_detection",
+                point="after_extraction_and_context_collection",
                 document_id=document_id,
                 chunk_index=chunk_index,
                 chunk_count=len(chunks),
@@ -745,7 +765,7 @@ def process_document_pipeline(
             assert_processing_active(is_processing_active)
 
             _log_stage(
-                "detect_for_review_chunk",
+                "extract_review_chunk_and_collect_context",
                 document_id,
                 time.perf_counter() - chunk_start,
                 chunk_index=chunk_index,
@@ -796,12 +816,10 @@ def process_document_pipeline(
                 postprocessor_cache_size=len(detection_runtime.postprocessor_cache),
             )
 
-            for finding in chunk_result.get(
-                "findings",
-                [],
-            ):
-                finding["id"] = "finding_" f"{len(combined_findings) + 1:06d}"
-                combined_findings.append(finding)
+            # Detection is finalized only after every audited page has supplied
+            # its context. No chunk-local result may be published prematurely.
+            if chunk_result.get("findings"):
+                raise ReviewAssetIntegrityError("UNEXPECTED_CHUNK_LOCAL_FINDINGS")
 
             total_text_items += chunk_result.get(
                 "summary",
@@ -1045,6 +1063,29 @@ def process_document_pipeline(
 
         assert_processing_active(
             is_processing_active
+        )
+
+        def report_detection_progress(completed: int, total: int) -> None:
+            progress_reporter.report(
+                PROCESSING_PROGRESS_ASSETS_COMPLETE
+                + (PROCESSING_PROGRESS_CHUNKS_COMPLETE - PROCESSING_PROGRESS_ASSETS_COMPLETE)
+                * completed // total
+            )
+
+        detection_started = time.perf_counter()
+        combined_findings = serialise_review_findings(
+            detection_session.finalize(
+                progress_callback=report_detection_progress,
+                check_active=check_validation_owner,
+            )
+        )
+        assert_processing_active(is_processing_active)
+        progress_reporter.report(PROCESSING_PROGRESS_CHUNKS_COMPLETE)
+        _log_stage(
+            "detect_full_document_context",
+            document_id,
+            time.perf_counter() - detection_started,
+            total_findings=len(combined_findings),
         )
 
         manifest = {

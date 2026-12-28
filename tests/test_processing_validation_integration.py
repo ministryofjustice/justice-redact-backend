@@ -116,6 +116,11 @@ def pipeline_context(tmp_path, monkeypatch):
         runtime_builder,
     )
 
+    detection_session = Mock()
+    detection_session.finalize.return_value = []
+    session_builder = Mock(return_value=detection_session)
+    monkeypatch.setattr(service, "DocumentDetectionSession", session_builder)
+
     detect = Mock(
         return_value=(
             {
@@ -177,6 +182,8 @@ def pipeline_context(tmp_path, monkeypatch):
         pages=pages,
         detect=detect,
         runtime_builder=runtime_builder,
+        session_builder=session_builder,
+        detection_session=detection_session,
         publish=publish,
         upload_file=upload_file,
         upload_json=upload_json,
@@ -238,6 +245,8 @@ def test_valid_pipeline_enables_audit_and_publishes(
         .kwargs["check_active"]
     )
 
+    assert pipeline_context.detect.call_args.kwargs["detection_session"] is pipeline_context.detection_session
+    pipeline_context.detection_session.finalize.assert_called_once()
     pipeline_context.upload_file.assert_called_once()
     pipeline_context.publish.assert_called_once()
 
@@ -280,6 +289,67 @@ def test_processing_uses_the_persisted_document_type(
 
     assert pipeline_context.runtime_builder.call_args.kwargs["doc_type"] == effective_type
     pipeline_context.publish.assert_called_once()
+
+
+def test_real_worker_finalizes_cross_chunk_alert_once(pipeline_context, monkeypatch):
+    from justice_redact.detection.document_session import DocumentDetectionSession
+    from justice_redact.detection.review import detect_for_review_chunk_with_document
+    from justice_redact.detection.runtime import build_detection_runtime
+    from justice_redact.presidio_settings import analysers
+
+    class EmptyComprehend:
+        def detect_pii_entities(self, **kwargs):
+            return {"Entities": []}
+
+    monkeypatch.setattr(analysers, "build_comprehend_client", EmptyComprehend)
+    monkeypatch.setattr(service, "DocumentDetectionSession", DocumentDetectionSession)
+    monkeypatch.setattr(service, "detect_for_review_chunk_with_document", detect_for_review_chunk_with_document)
+    monkeypatch.setattr(service, "build_detection_runtime", build_detection_runtime)
+    monkeypatch.setattr(service, "PDF_PROCESSING_CHUNK_SIZE", 1)
+    pipeline_context.document["documentType"] = "dps_multi"
+
+    note = [
+        "Case note", "Type Alert", "Sub type Made Active",
+        "Creation date time 1 January 2000, 1:00:00 am",
+        "Happened date 1 January 2000, 12:00:00 pm",
+        "Author name Joe Bloggs", "Location Example", "Text",
+        "Alert Risk and Domestic Violence Perpetrator made active.",
+    ]
+    pipeline_context.source.unlink()
+    with pymupdf.open() as pdf:
+        for lines in [note[:5], note[5:]]:
+            page = pdf.new_page()
+            for index, line in enumerate(lines):
+                page.insert_text((40, 55 + 24 * index), line, fontsize=10)
+        pdf.save(pipeline_context.source)
+
+    _run_pipeline("dps_multi")
+
+    pipeline_context.publish.assert_called_once()
+    published = pipeline_context.publish.call_args.kwargs["review_json"]
+    assert published["summary"]["totalPages"] == 2
+    assert [
+        f["entityText"] for f in published["findings"] if f["entityType"] == "SYSTEM_ALERT"
+    ] == note
+    assert len({f["id"] for f in published["findings"]}) == len(published["findings"])
+    assert {f["pageNumber"] for f in published["findings"]} == {1, 2}
+
+
+def test_document_context_failure_prevents_publication(pipeline_context):
+    pipeline_context.detection_session.finalize.side_effect = ReviewContentIntegrityError(
+        "INVALID_DETECTION_RESULT_RANGE"
+    )
+    with pytest.raises(ReviewContentIntegrityError):
+        _run_pipeline()
+    pipeline_context.publish.assert_not_called()
+
+
+def test_chunk_local_findings_prevent_premature_publication(pipeline_context):
+    pipeline_context.detect.return_value[0]["findings"].append({"id": "unexpected"})
+    with pytest.raises(ReviewAssetIntegrityError, match="UNEXPECTED_CHUNK_LOCAL_FINDINGS"):
+        _run_pipeline()
+    pipeline_context.detection_session.finalize.assert_not_called()
+    pipeline_context.publish.assert_not_called()
 
 
 def test_missing_review_page_prevents_publication(
