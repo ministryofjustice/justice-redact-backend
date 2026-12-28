@@ -3,6 +3,7 @@ from datetime import datetime
 from app.core.database import SessionLocal
 from app.models.review_result import ReviewResult
 from app.models.document import Document
+from app.services.evaluation_capture import promote_processing_result
 
 
 def upsert_review_result(document_id: str, review_json: dict) -> None:
@@ -28,6 +29,7 @@ def publish_review_result_if_processing_owner(
     claim_id: str,
     review_json: dict,
     completed_at: datetime,
+    evaluation_provenance: dict,
 ) -> bool:
     with SessionLocal() as session:
         document = session.execute(
@@ -44,6 +46,11 @@ def publish_review_result_if_processing_owner(
         if document is None:
             return False
 
+        promote_processing_result(
+            session, document, job_id, claim_id, review_json, completed_at,
+            evaluation_provenance,
+        )
+
         review_result = session.get(
             ReviewResult,
             document_id,
@@ -57,6 +64,8 @@ def publish_review_result_if_processing_owner(
             session.add(review_result)
         else:
             review_result.review_json = review_json
+
+        review_result.processing_result_id = job_id
 
         document.status = "ready_for_review"
         document.processing_progress = 100

@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 from datetime import datetime, timezone
+from unittest.mock import Mock
 
 from app.services import review_result_store
 
@@ -60,6 +61,8 @@ def test_publish_review_result_if_processing_owner_publishes_for_current_owner(
         lambda: session,
     )
 
+    promote = Mock()
+    monkeypatch.setattr(review_result_store, "promote_processing_result", promote)
     completed_at = datetime.now(timezone.utc)
 
     published = review_result_store.publish_review_result_if_processing_owner(
@@ -68,10 +71,13 @@ def test_publish_review_result_if_processing_owner_publishes_for_current_owner(
         claim_id="claim-123",
         review_json={"documentId": "document-123"},
         completed_at=completed_at,
+        evaluation_provenance={},
     )
 
     assert published is True
+    promote.assert_called_once()
     assert len(session.added) == 1
+    assert session.added[0].processing_result_id == "job-123"
     assert session.added[0].document_id == "document-123"
     assert session.added[0].review_json == {"documentId": "document-123"}
     assert session.committed is True
@@ -101,6 +107,7 @@ def test_publish_review_result_if_processing_owner_rejects_abandoned_document(
         claim_id="claim-123",
         review_json={"documentId": "document-123"},
         completed_at=datetime.now(timezone.utc),
+        evaluation_provenance={},
     )
 
     assert published is False

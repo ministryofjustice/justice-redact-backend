@@ -24,6 +24,10 @@ from app.services.document_store import (
 from app.services.review_result_store import (
     publish_review_result_if_processing_owner,
 )
+from app.services.evaluation_capture import (
+    capture_model_configuration, capture_page_inputs, discard_processing_staging,
+    installed_model_commit, stage_processing_pages,
+)
 from app.services.review_image_numbering import (
     assign_review_image_numbers,
 )
@@ -601,6 +605,7 @@ def process_document_pipeline(
         )
     )
 
+    staged_evaluation_pages = False
     try:
         assert_processing_active(is_processing_active)
 
@@ -687,6 +692,12 @@ def process_document_pipeline(
             total_page_count=page_count,
             max_core_pages=PDF_PROCESSING_CHUNK_SIZE,
         )
+        evaluation_provenance = {
+            "document_type": document["documentType"],
+            "effective_document_type": resolved_document_type,
+            "justice_redact_commit_sha": installed_model_commit(),
+            "model_configuration": capture_model_configuration(detection_runtime, detection_session),
+        }
         combined_findings = []
         total_text_items = 0
 
@@ -779,6 +790,14 @@ def process_document_pipeline(
                 page_start=page_start,
                 page_end=page_end,
             )
+
+            evaluation_pages = capture_page_inputs(
+                pdf_path, chunk_document, resolved_document_type, check_validation_owner,
+            )
+            staged_evaluation_pages = True
+            if not stage_processing_pages(document_id, job_id, claim_id, evaluation_pages):
+                raise DocumentProcessingCancelled("Document processing lost ownership before evaluation capture")
+            del evaluation_pages
 
             start = time.perf_counter()
 
@@ -1206,6 +1225,7 @@ def process_document_pipeline(
             claim_id=claim_id,
             review_json=result,
             completed_at=datetime.now(timezone.utc),
+            evaluation_provenance={**evaluation_provenance, "total_images": total_images},
         )
 
         if not published:
@@ -1213,6 +1233,7 @@ def process_document_pipeline(
                 "Document processing lost ownership " "before final publication"
             )
 
+        staged_evaluation_pages = False
         _log_stage(
             "upsert_review_result",
             document_id,
@@ -1274,6 +1295,14 @@ def process_document_pipeline(
         raise
 
     finally:
+        if staged_evaluation_pages:
+            try:
+                discard_processing_staging(document_id, job_id, claim_id)
+            except Exception as exc:
+                logger.error(
+                    "evaluation_staging_cleanup_failed",
+                    extra={"document_id": document_id, "error_type": type(exc).__name__},
+                )
         try:
             temporary_directory.cleanup()
 

@@ -14,3 +14,7 @@ class ReviewResult(Base):
     )
 
     review_json = Column(JSONB, nullable=False)
+
+    processing_result_id = Column(
+        String, ForeignKey("processing_results.processing_result_id"), nullable=True,
+    )

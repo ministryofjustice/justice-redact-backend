@@ -8,10 +8,11 @@ metadata:
 
 spec:
   schedule: "0 1 * * *"
+  timeZone: "Etc/UTC"
   successfulJobsHistoryLimit: 3
   failedJobsHistoryLimit: 3
   concurrencyPolicy: Forbid
-  startingDeadlineSeconds: 120
+  startingDeadlineSeconds: 3600
 
   jobTemplate:
     spec:
@@ -25,6 +26,7 @@ spec:
         spec:
           restartPolicy: Never
           securityContext:
+            fsGroup: 10001
             seccompProfile:
               type: RuntimeDefault
 
@@ -32,12 +34,10 @@ spec:
 
           containers:
             - name: data-extractor
-              # REPLACED: Use your own built ECR image instead of the deprecated external dependency
               image: ${IMAGE}
               imagePullPolicy: Always
 
-              # Run your custom internal extraction script
-              command: ["python", "app/cli/data_extractor.py"]
+              command: ["python", "-m", "app.cli.data_extractor"]
 
               securityContext:
                 allowPrivilegeEscalation: false
@@ -100,6 +100,9 @@ spec:
                     configMapKeyRef:
                       name: analytical-platform-data-export
                       key: ap_s3_role_arn
+
+                - name: EVALUATION_TEMP_DIR
+                  value: "/db-exporter"
 
                 - name: AWS_DEFAULT_REGION
                   value: "eu-west-2"
