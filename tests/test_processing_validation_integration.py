@@ -81,18 +81,20 @@ def pipeline_context(tmp_path, monkeypatch):
         downloaded_paths.append(destination)
         shutil.copyfile(source, destination)
 
+    document = {
+        "documentId": "document-1",
+        "documentType": "dps",
+        "filename": "example.pdf",
+        "processingProgress": 0,
+        "subjectName": "",
+        "subjectPrisonNumber": "",
+        "otherPhrases": "",
+    }
+
     monkeypatch.setattr(
         service,
         "get_document",
-        lambda _document_id: {
-            "documentId": "document-1",
-            "documentType": "dps",
-            "filename": "example.pdf",
-            "processingProgress": 0,
-            "subjectName": "",
-            "subjectPrisonNumber": "",
-            "otherPhrases": "",
-        },
+        lambda _document_id: document,
     )
 
     monkeypatch.setattr(
@@ -171,6 +173,7 @@ def pipeline_context(tmp_path, monkeypatch):
 
     return SimpleNamespace(
         source=source,
+        document=document,
         pages=pages,
         detect=detect,
         runtime_builder=runtime_builder,
@@ -181,10 +184,10 @@ def pipeline_context(tmp_path, monkeypatch):
     )
 
 
-def _run_pipeline():
+def _run_pipeline(document_type="dps"):
     service.process_document_pipeline(
         "document-1",
-        "dps",
+        document_type,
         job_id="job-1",
         claim_id="claim-1",
     )
@@ -257,6 +260,26 @@ def test_valid_pipeline_enables_audit_and_publishes(
         not path.exists()
         for path in pipeline_context.downloaded_paths
     )
+
+
+@pytest.mark.parametrize(
+    ("document_type", "effective_type"),
+    [
+        ("nomis", "nomis"),
+        ("dps", "dps"),
+        ("dps_multi", "dps_multi"),
+        ("unidentified", "nomis"),
+    ],
+)
+def test_processing_uses_the_persisted_document_type(
+    pipeline_context, document_type, effective_type
+):
+    pipeline_context.document["documentType"] = document_type
+
+    _run_pipeline(document_type)
+
+    assert pipeline_context.runtime_builder.call_args.kwargs["doc_type"] == effective_type
+    pipeline_context.publish.assert_called_once()
 
 
 def test_missing_review_page_prevents_publication(

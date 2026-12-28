@@ -46,7 +46,7 @@ router = APIRouter(prefix="/documents", tags=["documents"])
 @router.post("/upload")
 async def upload_document(
     file: UploadFile = File(...),
-    document_type: Literal["nomis", "dps", "unidentified"] = Form(
+    document_type: Literal["nomis", "dps", "dps_multi", "unidentified"] = Form(
         ...,
         alias="documentType",
     ),
