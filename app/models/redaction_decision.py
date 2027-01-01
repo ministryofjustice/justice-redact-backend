@@ -25,7 +25,3 @@ class RedactionDecision(Base):
         DateTime(timezone=True),
         nullable=False,
     )
-
-    processing_result_id = Column(
-        String, ForeignKey("processing_results.processing_result_id"), nullable=True,
-    )

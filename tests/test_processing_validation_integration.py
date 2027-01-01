@@ -154,14 +154,6 @@ def pipeline_context(tmp_path, monkeypatch):
         Mock(),
     )
 
-    monkeypatch.setattr(service, "installed_model_commit", lambda: "a" * 40)
-    monkeypatch.setattr(service, "capture_model_configuration", Mock(return_value={}))
-    monkeypatch.setattr(service, "capture_page_inputs", Mock(return_value=[{"page_number": 1}]))
-    stage = Mock(return_value=True)
-    discard = Mock()
-    monkeypatch.setattr(service, "stage_processing_pages", stage)
-    monkeypatch.setattr(service, "discard_processing_staging", discard)
-
     upload_json = Mock()
     upload_file = Mock()
     publish = Mock(return_value=True)
@@ -186,8 +178,6 @@ def pipeline_context(tmp_path, monkeypatch):
 
     return SimpleNamespace(
         source=source,
-        stage=stage,
-        discard=discard,
         document=document,
         pages=pages,
         detect=detect,
@@ -315,9 +305,6 @@ def test_real_worker_finalizes_cross_chunk_alert_once(pipeline_context, monkeypa
     monkeypatch.setattr(service, "DocumentDetectionSession", DocumentDetectionSession)
     monkeypatch.setattr(service, "detect_for_review_chunk_with_document", detect_for_review_chunk_with_document)
     monkeypatch.setattr(service, "build_detection_runtime", build_detection_runtime)
-    from app.services.evaluation_capture import capture_model_configuration, capture_page_inputs
-    monkeypatch.setattr(service, "capture_model_configuration", capture_model_configuration)
-    monkeypatch.setattr(service, "capture_page_inputs", capture_page_inputs)
     monkeypatch.setattr(service, "PDF_PROCESSING_CHUNK_SIZE", 1)
     pipeline_context.document["documentType"] = "dps_multi"
 
@@ -341,17 +328,6 @@ def test_real_worker_finalizes_cross_chunk_alert_once(pipeline_context, monkeypa
     pipeline_context.publish.assert_called_once()
     published = pipeline_context.publish.call_args.kwargs["review_json"]
     assert published["summary"]["totalPages"] == 2
-    provenance = pipeline_context.publish.call_args.kwargs["evaluation_provenance"]
-    assert provenance["document_type"] == "dps_multi"
-    assert provenance["effective_document_type"] == "dps_multi"
-    assert provenance["model_configuration"]["detection"]["max_core_pages"] == 1
-    assert provenance["justice_redact_commit_sha"] == "a" * 40
-    pages = [call.args[3][0] for call in pipeline_context.stage.call_args_list]
-    assert [page["page_number"] for page in pages] == [1, 2]
-    assert note[0] in pages[0]["page_text"]
-    assert note[-1] in pages[1]["detector_page_text"]
-    pipeline_context.discard.assert_not_called()
-
     assert [
         f["entityText"] for f in published["findings"] if f["entityType"] == "SYSTEM_ALERT"
     ] == note

@@ -1,4 +1,4 @@
-from sqlalchemy import CheckConstraint, UniqueConstraint, Column, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import Column, DateTime, ForeignKey, Integer, String, Text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.sql import func
 
@@ -7,14 +7,6 @@ from app.models.base import Base
 
 class RedactionRun(Base):
     __tablename__ = "redaction_runs"
-    __table_args__ = (
-        UniqueConstraint("document_id", "export_version", name="uq_redaction_runs_export_version"),
-        CheckConstraint(
-            "(status = 'completed' AND export_version IS NOT NULL AND export_version > 0) "
-            "OR (status <> 'completed' AND export_version IS NULL AND previous_successful_run_id IS NULL)",
-            name="ck_redaction_runs_export_version",
-        ),
-    )
 
     run_id = Column(
         String,
@@ -100,9 +92,3 @@ class RedactionRun(Base):
         DateTime(timezone=True),
         nullable=True,
     )
-
-    processing_result_id = Column(
-        String, ForeignKey("processing_results.processing_result_id"), nullable=True,
-    )
-    export_version = Column(Integer, nullable=True)
-    previous_successful_run_id = Column(String, ForeignKey("redaction_runs.run_id"), nullable=True)
