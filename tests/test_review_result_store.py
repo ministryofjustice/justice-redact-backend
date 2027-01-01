@@ -67,13 +67,33 @@ def test_publish_review_result_if_processing_owner_publishes_for_current_owner(
         job_id="job-123",
         claim_id="claim-123",
         review_json={"documentId": "document-123"},
+        page_text=[{
+            "page_number": 1,
+            "text": "Example text",
+            "source_spans": [],
+            "section_label": "full_document",
+        }],
+        justice_redact_commit_sha="a" * 40,
+        model_configuration={
+            "document_type": "dps",
+            "effective_document_type": "dps",
+        },
         completed_at=completed_at,
     )
 
     assert published is True
     assert len(session.added) == 1
     assert session.added[0].document_id == "document-123"
-    assert session.added[0].review_json == {"documentId": "document-123"}
+    assert session.added[0].review_json == {
+        "documentId": "document-123"
+    }
+    assert session.added[0].page_text[0]["text"] == "Example text"
+    assert session.added[0].page_text[0]["page_number"] == 1
+    assert session.added[0].justice_redact_commit_sha == "a" * 40
+    assert session.added[0].model_configuration == {
+        "document_type": "dps",
+        "effective_document_type": "dps",
+    }
     assert session.committed is True
     assert document.status == "ready_for_review"
     assert document.processing_progress == 100
@@ -100,6 +120,17 @@ def test_publish_review_result_if_processing_owner_rejects_abandoned_document(
         job_id="job-123",
         claim_id="claim-123",
         review_json={"documentId": "document-123"},
+        page_text=[{
+            "page_number": 1,
+            "text": "Example text",
+            "source_spans": [],
+            "section_label": "full_document",
+        }],
+        justice_redact_commit_sha="a" * 40,
+        model_configuration={
+            "document_type": "dps",
+            "effective_document_type": "dps",
+        },
         completed_at=datetime.now(timezone.utc),
     )
 

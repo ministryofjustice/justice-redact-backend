@@ -116,8 +116,24 @@ def pipeline_context(tmp_path, monkeypatch):
         runtime_builder,
     )
 
+    monkeypatch.setattr(
+        service,
+        "get_justice_redact_commit_sha",
+        lambda: "a" * 40,
+    )
+
     detection_session = Mock()
     detection_session.finalize.return_value = []
+
+    detection_session.processing_snapshot.return_value = {
+        "page_text": [{
+            "page_number": 1,
+            "section_label": "full_document",
+            "text": "",
+            "source_spans": [],
+        }],
+        "model_configuration": {},
+    }
     session_builder = Mock(return_value=detection_session)
     monkeypatch.setattr(service, "DocumentDetectionSession", session_builder)
 
@@ -290,6 +306,20 @@ def test_processing_uses_the_persisted_document_type(
     assert pipeline_context.runtime_builder.call_args.kwargs["doc_type"] == effective_type
     pipeline_context.publish.assert_called_once()
 
+    published = pipeline_context.publish.call_args.kwargs
+
+    assert published["justice_redact_commit_sha"] == "a" * 40
+
+    assert published["model_configuration"]["document_type"] == (
+        document_type
+    )
+
+    assert published["model_configuration"]["effective_document_type"] == (
+        effective_type
+    )
+
+    assert published["page_text"][0]["page_number"] == 1
+
 
 def test_real_worker_finalizes_cross_chunk_alert_once(pipeline_context, monkeypatch):
     from justice_redact.detection.document_session import DocumentDetectionSession
@@ -328,6 +358,27 @@ def test_real_worker_finalizes_cross_chunk_alert_once(pipeline_context, monkeypa
     pipeline_context.publish.assert_called_once()
     published = pipeline_context.publish.call_args.kwargs["review_json"]
     assert published["summary"]["totalPages"] == 2
+
+    captured = pipeline_context.publish.call_args.kwargs
+
+    assert [
+        page["page_number"] for page in captured["page_text"]
+    ] == [1, 2]
+
+    assert "Case note" in captured["page_text"][0]["text"]
+
+    assert (
+        "Alert Risk and Domestic Violence Perpetrator made active."
+        in captured["page_text"][1]["text"]
+    )
+
+    assert captured["model_configuration"]["effective_document_type"] == (
+        "dps_multi"
+    )
+
+    assert "full_document" in captured["model_configuration"][
+        "section_policies"
+    ]
     assert [
         f["entityText"] for f in published["findings"] if f["entityType"] == "SYSTEM_ALERT"
     ] == note
@@ -728,3 +779,82 @@ def test_document_status_exposes_recognised_failure_code(
         result["processingFailureCode"]
         == expected_code
     )
+
+
+def test_processing_commit_sha_uses_installed_metadata(monkeypatch):
+    metadata = json.dumps({
+        "vcs_info": {
+            "vcs": "git",
+            "commit_id": "b" * 40,
+        }
+    })
+
+    monkeypatch.setattr(
+        service,
+        "distribution",
+        lambda name: SimpleNamespace(
+            read_text=lambda filename: metadata,
+            locate_file=lambda filename: (
+                service.justice_redact.__path__[0]
+            ),
+        ),
+    )
+
+    assert service.get_justice_redact_commit_sha() == "b" * 40
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        None,
+        "invalid-json",
+        "{}",
+        json.dumps({"vcs_info": {"vcs": "git", "commit_id": "invalid"}}),
+        json.dumps({"vcs_info": {"vcs": "other", "commit_id": "a" * 40}}),
+    ],
+)
+def test_processing_commit_sha_rejects_invalid_metadata(
+    monkeypatch,
+    metadata,
+):
+    monkeypatch.setattr(
+        service,
+        "distribution",
+        lambda name: SimpleNamespace(
+            read_text=lambda filename: metadata,
+            locate_file=lambda filename: (
+                service.justice_redact.__path__[0]
+            ),
+        ),
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match="JUSTICE_REDACT_COMMIT_UNAVAILABLE",
+    ):
+        service.get_justice_redact_commit_sha()
+
+
+def test_processing_commit_sha_rejects_unverified_import_location(
+    monkeypatch,
+    tmp_path,
+):
+    monkeypatch.setattr(
+        service,
+        "distribution",
+        lambda name: SimpleNamespace(
+            locate_file=lambda filename: tmp_path / "justice_redact",
+            read_text=lambda filename: json.dumps({
+                "vcs_info": {
+                    "vcs": "git",
+                    "commit_id": "a" * 40,
+                }
+            }),
+        ),
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match="JUSTICE_REDACT_COMMIT_UNAVAILABLE",
+    ):
+        service.get_justice_redact_commit_sha()

@@ -29,7 +29,7 @@ system-certs = true
 package = false
 
 [tool.uv.sources]
-justice-redact = { git = "https://github.com/moj-analytical-services/justice-redact.git", rev = "f94710708ffadd2dc5543c926fef645a67535747" }
+justice-redact = { git = "https://github.com/moj-analytical-services/justice-redact.git", rev = "22223b14de06d97c37280b92029e6327399cdd81" }
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

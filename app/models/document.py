@@ -1,4 +1,4 @@
-from sqlalchemy import Column, DateTime, ForeignKey, String, Text, Integer
+from sqlalchemy import Column, DateTime, ForeignKey, String, Text, Integer, BigInteger
 from sqlalchemy.sql import func
 
 from app.models.base import Base
@@ -82,3 +82,15 @@ class Document(Base):
     redaction_completed_at = Column(DateTime(timezone=True), nullable=True)
 
     error_message = Column(Text, nullable=True)
+
+    data_revision = Column(
+        BigInteger,
+        nullable=False,
+        server_default="1",
+    )
+
+    extracted_revision = Column(
+        BigInteger,
+        nullable=False,
+        server_default="0",
+    )

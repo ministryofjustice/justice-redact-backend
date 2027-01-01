@@ -145,6 +145,9 @@ jobs:
 
           envsubst '$NAMESPACE' < deployments/templates/fluent-bit-configmap.yml > k8s/app/fluent-bit-configmap.yml
           envsubst '$NAMESPACE' < deployments/templates/worker-fluent-bit-configmap.yml > k8s/app/worker-fluent-bit-configmap.yml
+
+          # Use the same backend image for AP data extraction.
+          envsubst < deployments/templates/data-extractor-job.yml > k8s/app/data-extractor-job.yml
         env:
           REGISTRY: ${{ steps.login-ecr.outputs.registry }}
           REPOSITORY: justice-redact/justice-redact-dev

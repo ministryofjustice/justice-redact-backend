@@ -1,10 +1,13 @@
 from datetime import datetime, timezone
 import json
+import re
+from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
 from fractions import Fraction
 import time
 from tempfile import TemporaryDirectory
 import pymupdf
+import justice_redact
 
 from app.logging_config import logger
 from app.services.document_processing_failures import (
@@ -548,6 +551,57 @@ def build_review_search_pages(
     return search_pages
 
 
+def get_justice_redact_commit_sha() -> str:
+    """Return the Git commit of the installed Justice Redact package."""
+    try:
+        installed = distribution("justice-redact")
+
+        imported_paths = {
+            Path(path).resolve()
+            for path in justice_redact.__path__
+        }
+
+        installed_path = Path(
+            installed.locate_file("justice_redact")
+        ).resolve()
+
+        if imported_paths != {installed_path}:
+            raise RuntimeError(
+                "JUSTICE_REDACT_COMMIT_UNAVAILABLE"
+            )
+
+        raw_metadata = installed.read_text("direct_url.json")
+
+        metadata = json.loads(raw_metadata) if raw_metadata else None
+
+    except (PackageNotFoundError, OSError, ValueError):
+        raise RuntimeError(
+            "JUSTICE_REDACT_COMMIT_UNAVAILABLE"
+        ) from None
+
+    vcs_info = (
+        metadata.get("vcs_info")
+        if isinstance(metadata, dict)
+        else None
+    )
+
+    commit_sha = (
+        vcs_info.get("commit_id")
+        if isinstance(vcs_info, dict)
+        else None
+    )
+
+    if (
+        not isinstance(vcs_info, dict)
+        or vcs_info.get("vcs") != "git"
+        or not isinstance(commit_sha, str)
+        or not re.fullmatch(r"[0-9a-f]{40}", commit_sha)
+    ):
+        raise RuntimeError("JUSTICE_REDACT_COMMIT_UNAVAILABLE")
+
+    return commit_sha
+
+
 def process_document_pipeline(
     document_id: str,
     document_type: str,
@@ -664,6 +718,8 @@ def process_document_pipeline(
 
         if resolved_document_type == "unidentified":
             resolved_document_type = "nomis"
+
+        justice_redact_commit_sha = get_justice_redact_commit_sha()
 
         detection_runtime = build_detection_runtime(
             doc_type=resolved_document_type,
@@ -1072,6 +1128,16 @@ def process_document_pipeline(
                 * completed // total
             )
 
+        processing_snapshot = detection_session.processing_snapshot()
+
+        page_text = processing_snapshot["page_text"]
+
+        model_configuration = {
+            **processing_snapshot["model_configuration"],
+            "document_type": document["documentType"],
+            "effective_document_type": resolved_document_type,
+        }
+
         detection_started = time.perf_counter()
         combined_findings = serialise_review_findings(
             detection_session.finalize(
@@ -1152,6 +1218,7 @@ def process_document_pipeline(
                 "totalPages": page_count,
                 "totalTextItems": total_text_items,
                 "totalFindings": len(combined_findings),
+                "totalImages": total_images,
             },
             "subjectDetails": {
                 "subjectName": (document["subjectName"] or ""),
@@ -1205,6 +1272,9 @@ def process_document_pipeline(
             job_id=job_id,
             claim_id=claim_id,
             review_json=result,
+            page_text=page_text,
+            justice_redact_commit_sha=justice_redact_commit_sha,
+            model_configuration=model_configuration,
             completed_at=datetime.now(timezone.utc),
         )
 

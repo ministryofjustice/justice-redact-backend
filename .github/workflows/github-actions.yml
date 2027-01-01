@@ -125,9 +125,9 @@ jobs:
           envsubst '$NAMESPACE' < deployments/templates/fluent-bit-configmap.yml > k8s/app/fluent-bit-configmap.yml
           envsubst '$NAMESPACE' < deployments/templates/worker-fluent-bit-configmap.yml > k8s/app/worker-fluent-bit-configmap.yml
 
-          # Analytical Platform data extractor — enabled for dev, staging & prod.
-          # Production remains disabled until its AP data-export configuration is provisioned.
-          if [ "${ENVIRONMENT}" = "dev" ] || [ "${ENVIRONMENT}" = "staging" ] || [ "${ENVIRONMENT}" = "prod" ]; then
+          # Analytical Platform data extractor — dev and staging.
+          # Enable production after its AP configuration is confirmed.
+          if [ "${ENVIRONMENT}" = "dev" ] || [ "${ENVIRONMENT}" = "staging" ]; then
             envsubst < deployments/templates/data-extractor-job.yml > k8s/app/data-extractor-job.yml
           fi
 
