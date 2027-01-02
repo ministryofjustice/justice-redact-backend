@@ -671,3 +671,14 @@ def test_legacy_document_preserves_unknown_completion_timestamp(
 
     assert metadata["justice_redact_commit_sha"] is None
     assert metadata["model_configuration"] is None
+
+
+def test_redaction_integrity_failure_is_exported_as_safe_error_code():
+    metadata = data_extractor.safe_error_metadata({
+        "status": "failed",
+        "error_message": "REDACTION_INTEGRITY_FAILED",
+    })
+
+    assert "error_message" not in metadata
+    assert metadata["error_recorded"] is True
+    assert metadata["error_code"] == "REDACTION_INTEGRITY_FAILED"

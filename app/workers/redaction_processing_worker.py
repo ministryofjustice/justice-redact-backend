@@ -7,6 +7,10 @@ from uuid import uuid4
 
 from app.logging_config import configure_logging, logger
 from app.models.redaction_models import ApplyRedactionsRequest
+from app.services.redaction_integrity import (
+    REDACTION_INTEGRITY_FAILED,
+    RedactionIntegrityError,
+)
 from app.services.redaction_run_store import (
     claim_redaction_run,
     complete_redaction_run,
@@ -39,6 +43,21 @@ class RedactionProcessingMessage:
 PROCESSING_LEASE_SECONDS = 900
 HEARTBEAT_INTERVAL_SECONDS = 300
 MAX_RECEIVE_COUNT = 3
+
+
+def _is_acknowledgeable_terminal_run(run: dict) -> bool:
+    if run["status"] in {"completed", "cancelled"}:
+        return True
+
+    # Deterministic integrity failures are acknowledged after their
+    # terminal state is committed. If acknowledgement failed, discard
+    # the duplicate delivery without claiming the run again.
+    #
+    # Preserve the existing retry/DLQ behaviour for other failures.
+    return (
+        run["status"] == "failed"
+        and run.get("errorMessage") == REDACTION_INTEGRITY_FAILED
+    )
 
 
 class RedactionProcessingProgressReporter:
@@ -238,10 +257,7 @@ def process_sqs_message(message: dict) -> None:
         )
         return
 
-    if redaction_run["status"] in {
-        "completed",
-        "cancelled",
-    }:
+    if _is_acknowledgeable_terminal_run(redaction_run):
         logger.info(
             "redaction_processing_message_discarded",
             extra={
@@ -272,10 +288,10 @@ def process_sqs_message(message: dict) -> None:
     if not claimed:
         latest_run = get_redaction_run(parsed.run_id)
 
-        if latest_run is not None and latest_run["status"] in {
-            "completed",
-            "cancelled",
-        }:
+        if (
+            latest_run is not None
+            and _is_acknowledgeable_terminal_run(latest_run)
+        ):
             delete_redaction_processing_message(
                 receipt_handle=receipt_handle,
             )
@@ -413,12 +429,24 @@ def process_sqs_message(message: dict) -> None:
         return
 
     except Exception as exc:
-        terminal = receive_count >= MAX_RECEIVE_COUNT
+        integrity_failure = isinstance(
+            exc,
+            RedactionIntegrityError,
+        )
+
+        terminal = (
+            integrity_failure
+            or receive_count >= MAX_RECEIVE_COUNT
+        )
 
         failed = fail_redaction_run(
             run_id=parsed.run_id,
             claim_id=claim_id,
-            error_message="Redaction processing failed",
+            error_message=(
+                REDACTION_INTEGRITY_FAILED
+                if integrity_failure
+                else "Redaction processing failed"
+            ),
             terminal=terminal,
         )
 
@@ -476,6 +504,16 @@ def process_sqs_message(message: dict) -> None:
                 "error_type": type(exc).__name__,
             },
         )
+
+        if integrity_failure:
+            # The terminal failure has been committed and the failed
+            # claim's unpublished assets have been cleaned up, or
+            # cleanup failure has been logged. Retrying the same
+            # immutable decisions cannot resolve this integrity error.
+            delete_redaction_processing_message(
+                receipt_handle=receipt_handle,
+            )
+            return
 
         raise
 

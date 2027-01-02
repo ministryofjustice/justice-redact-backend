@@ -386,3 +386,305 @@ def test_s3_reports_individual_object_deletion_failures(
         match="could not delete all listed objects",
     ):
         s3_service.delete_s3_prefix(prefix)
+
+
+@pytest.mark.parametrize("receive_count", [1, 2, 3])
+def test_integrity_failure_is_immediately_terminal(
+    monkeypatch,
+    receive_count,
+):
+    calls, objects, prefix, published_prefix = (
+        _configure_worker(
+            monkeypatch,
+            processing_error=worker.RedactionIntegrityError(
+                "Synthetic integrity failure"
+            ),
+        )
+    )
+
+    call_order = []
+
+    original_fail = worker.fail_redaction_run
+    original_cleanup = worker.delete_s3_prefix
+    original_acknowledge = (
+        worker.delete_redaction_processing_message
+    )
+
+    def fail(*args, **kwargs):
+        call_order.append("failure")
+        return original_fail(*args, **kwargs)
+
+    def cleanup(*args, **kwargs):
+        call_order.append("cleanup")
+        return original_cleanup(*args, **kwargs)
+
+    def acknowledge(*args, **kwargs):
+        call_order.append("acknowledgement")
+        return original_acknowledge(*args, **kwargs)
+
+    monkeypatch.setattr(
+        worker,
+        "fail_redaction_run",
+        fail,
+    )
+
+    monkeypatch.setattr(
+        worker,
+        "delete_s3_prefix",
+        cleanup,
+    )
+
+    monkeypatch.setattr(
+        worker,
+        "delete_redaction_processing_message",
+        acknowledge,
+    )
+
+    worker.process_sqs_message(
+        _message(receive_count)
+    )
+
+    assert len(calls["failures"]) == 1
+    assert calls["failures"][0]["terminal"] is True
+
+    assert calls["failures"][0]["error_message"] == (
+        "REDACTION_INTEGRITY_FAILED"
+    )
+
+    assert calls["cleanup"] == [prefix]
+    assert calls["completions"] == []
+
+    assert calls["acknowledgements"] == [{
+        "receipt_handle": "receipt-123",
+    }]
+
+    # Acknowledge only after the durable failure transition
+    # and claim-specific cleanup.
+    assert call_order == [
+        "failure",
+        "cleanup",
+        "acknowledgement",
+    ]
+
+    assert not any(
+        key.startswith(prefix)
+        for key in objects
+    )
+
+    assert (
+        objects[published_prefix + "exports/redacted.pdf"]
+        == b"PUBLISHED"
+    )
+
+
+def test_integrity_failure_does_not_cleanup_after_lost_authority(
+    monkeypatch,
+):
+    calls, objects, prefix, published_prefix = (
+        _configure_worker(
+            monkeypatch,
+            failure_accepted=False,
+            processing_error=worker.RedactionIntegrityError(
+                "Synthetic stale integrity failure"
+            ),
+        )
+    )
+
+    worker.process_sqs_message(_message(1))
+
+    assert len(calls["failures"]) == 1
+    assert calls["failures"][0]["terminal"] is True
+
+    assert calls["cleanup"] == []
+    assert calls["completions"] == []
+    assert len(calls["acknowledgements"]) == 1
+
+    assert prefix + "exports/redacted.pdf" in objects
+    assert published_prefix + "exports/redacted.pdf" in objects
+
+
+def test_duplicate_terminal_integrity_message_is_discarded(
+    monkeypatch,
+):
+    calls, _, _, _ = _configure_worker(monkeypatch)
+
+    monkeypatch.setattr(
+        worker,
+        "get_redaction_run",
+        lambda run_id: {
+            **_run_state(),
+            "status": "failed",
+            "errorMessage": "REDACTION_INTEGRITY_FAILED",
+        },
+    )
+
+    worker.process_sqs_message(_message(2))
+
+    assert calls["claims"] == []
+    assert calls["failures"] == []
+    assert calls["cleanup"] == []
+    assert calls["completions"] == []
+
+    assert calls["acknowledgements"] == [{
+        "receipt_handle": "receipt-123",
+    }]
+
+
+def test_integrity_failure_during_claim_race_is_discarded(
+    monkeypatch,
+):
+    calls, _, _, _ = _configure_worker(monkeypatch)
+
+    states = iter([
+        _run_state(),
+        {
+            **_run_state(),
+            "status": "failed",
+            "errorMessage": "REDACTION_INTEGRITY_FAILED",
+        },
+    ])
+
+    monkeypatch.setattr(
+        worker,
+        "get_redaction_run",
+        lambda run_id: next(states),
+    )
+
+    def claim(**kwargs):
+        calls["claims"].append(kwargs)
+        return False
+
+    monkeypatch.setattr(
+        worker,
+        "claim_redaction_run",
+        claim,
+    )
+
+    worker.process_sqs_message(_message(2))
+
+    assert len(calls["claims"]) == 1
+
+    assert calls["failures"] == []
+    assert calls["cleanup"] == []
+    assert calls["completions"] == []
+
+    assert calls["acknowledgements"] == [{
+        "receipt_handle": "receipt-123",
+    }]
+
+
+def test_failed_integrity_acknowledgement_recovers_on_redelivery(
+    monkeypatch,
+):
+    calls, _, prefix, _ = _configure_worker(
+        monkeypatch,
+        processing_error=worker.RedactionIntegrityError(
+            "Synthetic integrity failure"
+        ),
+    )
+
+    state = _run_state()
+
+    monkeypatch.setattr(
+        worker,
+        "get_redaction_run",
+        lambda run_id: dict(state),
+    )
+
+    original_fail = worker.fail_redaction_run
+
+    def fail(**kwargs):
+        accepted = original_fail(**kwargs)
+
+        if accepted:
+            state.update({
+                "status": "failed",
+                "errorMessage": kwargs["error_message"],
+            })
+
+        return accepted
+
+    monkeypatch.setattr(
+        worker,
+        "fail_redaction_run",
+        fail,
+    )
+
+    acknowledgement_attempts = []
+
+    def acknowledge(**kwargs):
+        acknowledgement_attempts.append(kwargs)
+
+        if len(acknowledgement_attempts) == 1:
+            raise RuntimeError("Synthetic SQS acknowledgement failure")
+
+        calls["acknowledgements"].append(kwargs)
+
+    monkeypatch.setattr(
+        worker,
+        "delete_redaction_processing_message",
+        acknowledge,
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match="Synthetic SQS acknowledgement failure",
+    ):
+        worker.process_sqs_message(_message(1))
+
+    assert state["status"] == "failed"
+
+    assert state["errorMessage"] == (
+        "REDACTION_INTEGRITY_FAILED"
+    )
+
+    assert len(calls["claims"]) == 1
+    assert len(calls["failures"]) == 1
+    assert calls["cleanup"] == [prefix]
+
+    # Redelivery must acknowledge the terminal run without
+    # repeating PDF work, claiming again or cleaning again.
+    worker.process_sqs_message(_message(2))
+
+    assert len(calls["claims"]) == 1
+    assert len(calls["failures"]) == 1
+    assert calls["cleanup"] == [prefix]
+
+    assert len(acknowledgement_attempts) == 2
+    assert len(calls["acknowledgements"]) == 1
+    assert calls["completions"] == []
+
+
+def test_other_terminal_failures_preserve_existing_dlq_behaviour(
+    monkeypatch,
+):
+    calls, _, _, _ = _configure_worker(monkeypatch)
+
+    monkeypatch.setattr(
+        worker,
+        "get_redaction_run",
+        lambda run_id: {
+            **_run_state(),
+            "status": "failed",
+            "errorMessage": "Redaction processing failed",
+        },
+    )
+
+    def claim(**kwargs):
+        calls["claims"].append(kwargs)
+        return False
+
+    monkeypatch.setattr(
+        worker,
+        "claim_redaction_run",
+        claim,
+    )
+
+    worker.process_sqs_message(
+        _message(worker.MAX_RECEIVE_COUNT)
+    )
+
+    assert len(calls["claims"]) == 1
+    assert calls["failures"] == []
+    assert calls["cleanup"] == []
+    assert calls["acknowledgements"] == []
