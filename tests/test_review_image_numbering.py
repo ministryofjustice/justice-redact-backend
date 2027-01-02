@@ -208,6 +208,27 @@ def setup_review_chunks(monkeypatch, *, numbered):
         for chunk in chunks
     ]
 
+    # Persist complete historical Review page records.
+    # Keep the original numbered/unnumbered image state
+    # so the legacy numbering tests remain meaningful.
+    for chunk_pages in all_pages:
+        for page in chunk_pages:
+            page.setdefault("textItems", [])
+            page.setdefault("tables", [])
+
+            for image in page["images"]:
+                image["bbox"] = {
+                    "x0": 10,
+                    "y0": 10,
+                    "x1": 100,
+                    "y1": 100,
+                }
+
+                image["imageUrl"] = (
+                    f"/documents/{document_id}"
+                    f"/images/{image['imageId']}.png"
+                )
+
     stored = {
         key: {"pages": pages}
         for key, pages in zip(keys, all_pages)

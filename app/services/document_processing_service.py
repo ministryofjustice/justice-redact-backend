@@ -1,12 +1,25 @@
 from datetime import datetime, timezone
 import json
+import re
+from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
 from fractions import Fraction
-import shutil
 import time
+from tempfile import TemporaryDirectory
 import pymupdf
+import justice_redact
 
 from app.logging_config import logger
+from app.services.document_processing_failures import (
+    ReviewAssetIntegrityError,
+)
+from app.services.review_asset_validation import (
+    validate_review_chunk_pages,
+    validate_generated_image_preview,
+)
+from justice_redact.pdf_handler.validation import (
+    preflight_pdf_compatibility,
+)
 from app.services.document_store import (
     get_document,
     update_document_processing_progress,
@@ -32,14 +45,25 @@ from app.services.s3_service import (
 )
 from justice_redact.detection.review import (
     detect_for_review_chunk_with_document,
+    serialise_review_findings,
 )
+from justice_redact.detection.document_session import DocumentDetectionSession
 from justice_redact.detection.runtime import build_detection_runtime
 from justice_redact.pdf_handler.images import render_pdf_region_to_png
+
+from app.services.review_asset_integrity import (
+    REVIEW_INTEGRITY_VERSION,
+    file_sha256,
+    json_sha256,
+    validate_review_manifest,
+    validate_stored_review_chunk,
+)
 
 
 PDF_PROCESSING_CHUNK_SIZE = 100
 PROCESSING_PROGRESS_SETUP_COMPLETE = 1
 PROCESSING_PROGRESS_CHUNKS_COMPLETE = 98
+PROCESSING_PROGRESS_ASSETS_COMPLETE = 70
 
 _CGROUP_MEMORY_CURRENT_PATH = Path("/sys/fs/cgroup/memory.current")
 _CGROUP_MEMORY_PEAK_PATH = Path("/sys/fs/cgroup/memory.peak")
@@ -101,6 +125,44 @@ def assert_processing_active(
         raise DocumentProcessingCancelled(
             "Document processing is no longer authoritative"
         )
+
+
+VALIDATION_OWNERSHIP_CHECK_INTERVAL_SECONDS = 2.0
+
+
+def build_validation_ownership_check(
+    is_processing_active,
+):
+    """
+    Allow frequent cancellation checkpoints without
+    making a database request on every inspected page.
+
+    Authoritative ownership is still checked directly
+    at processing stage boundaries and publication.
+    """
+    next_check_at = None
+
+    def check():
+        nonlocal next_check_at
+
+        now = time.monotonic()
+
+        if (
+            next_check_at is not None
+            and now < next_check_at
+        ):
+            return
+
+        assert_processing_active(
+            is_processing_active
+        )
+
+        next_check_at = (
+            time.monotonic()
+            + VALIDATION_OWNERSHIP_CHECK_INTERVAL_SECONDS
+        )
+
+    return check
 
 
 def _log_stage(
@@ -335,6 +397,7 @@ def calculate_chunk_processing_progress(
     stage: str,
     completed: int,
     total: int,
+    deferred_detection: bool = False,
 ) -> int:
     if total_pages <= 0:
         raise ValueError("total_pages must be greater than 0")
@@ -350,7 +413,14 @@ def calculate_chunk_processing_progress(
 
     stage_progress = Fraction(completed, total)
 
-    if stage == "extraction":
+    if deferred_detection:
+        if stage == "extraction":
+            chunk_progress = stage_progress / 2
+        elif stage == "persistence":
+            chunk_progress = Fraction(1, 2) + (stage_progress / 2)
+        else:
+            raise ValueError(f"Unknown deferred processing progress stage: {stage}")
+    elif stage == "extraction":
         chunk_progress = stage_progress / 3
     elif stage == "detection":
         chunk_progress = Fraction(1, 3) + (stage_progress / 3)
@@ -366,9 +436,11 @@ def calculate_chunk_processing_progress(
         Fraction(completed_pages_before_chunk, 1) + (chunk_page_count * chunk_progress)
     ) / total_pages
 
-    progress_span = (
-        PROCESSING_PROGRESS_CHUNKS_COMPLETE - PROCESSING_PROGRESS_SETUP_COMPLETE
+    end_progress = (
+        PROCESSING_PROGRESS_ASSETS_COMPLETE if deferred_detection
+        else PROCESSING_PROGRESS_CHUNKS_COMPLETE
     )
+    progress_span = end_progress - PROCESSING_PROGRESS_SETUP_COMPLETE
 
     progress = PROCESSING_PROGRESS_SETUP_COMPLETE + int(
         progress_span * document_work_progress
@@ -376,7 +448,7 @@ def calculate_chunk_processing_progress(
 
     return min(
         progress,
-        PROCESSING_PROGRESS_CHUNKS_COMPLETE,
+        end_progress,
     )
 
 
@@ -479,6 +551,57 @@ def build_review_search_pages(
     return search_pages
 
 
+def get_justice_redact_commit_sha() -> str:
+    """Return the Git commit of the installed Justice Redact package."""
+    try:
+        installed = distribution("justice-redact")
+
+        imported_paths = {
+            Path(path).resolve()
+            for path in justice_redact.__path__
+        }
+
+        installed_path = Path(
+            installed.locate_file("justice_redact")
+        ).resolve()
+
+        if imported_paths != {installed_path}:
+            raise RuntimeError(
+                "JUSTICE_REDACT_COMMIT_UNAVAILABLE"
+            )
+
+        raw_metadata = installed.read_text("direct_url.json")
+
+        metadata = json.loads(raw_metadata) if raw_metadata else None
+
+    except (PackageNotFoundError, OSError, ValueError):
+        raise RuntimeError(
+            "JUSTICE_REDACT_COMMIT_UNAVAILABLE"
+        ) from None
+
+    vcs_info = (
+        metadata.get("vcs_info")
+        if isinstance(metadata, dict)
+        else None
+    )
+
+    commit_sha = (
+        vcs_info.get("commit_id")
+        if isinstance(vcs_info, dict)
+        else None
+    )
+
+    if (
+        not isinstance(vcs_info, dict)
+        or vcs_info.get("vcs") != "git"
+        or not isinstance(commit_sha, str)
+        or not re.fullmatch(r"[0-9a-f]{40}", commit_sha)
+    ):
+        raise RuntimeError("JUSTICE_REDACT_COMMIT_UNAVAILABLE")
+
+    return commit_sha
+
+
 def process_document_pipeline(
     document_id: str,
     document_type: str,
@@ -515,8 +638,22 @@ def process_document_pipeline(
         initial_progress=document["processingProgress"],
     )
 
-    temp_pdf_path = Path("/tmp") / f"{document_id}.pdf"
-    image_preview_dir = Path("/tmp") / "processed" / document_id / "images"
+    temporary_directory = TemporaryDirectory(
+        prefix="jr-processing-",
+    )
+
+    temporary_root = Path(
+        temporary_directory.name
+    )
+
+    temp_pdf_path = temporary_root / "source.pdf"
+    image_preview_dir = temporary_root / "images"
+
+    check_validation_owner = (
+        build_validation_ownership_check(
+            is_processing_active
+        )
+    )
 
     try:
         assert_processing_active(is_processing_active)
@@ -530,6 +667,23 @@ def process_document_pipeline(
 
         _log_stage(
             "download_file_from_s3",
+            document_id,
+            time.perf_counter() - start,
+        )
+
+        start = time.perf_counter()
+
+        preflight_pdf_compatibility(
+            temp_pdf_path,
+            check_active=check_validation_owner,
+        )
+
+        assert_processing_active(
+            is_processing_active
+        )
+
+        _log_stage(
+            "pdf_compatibility_preflight",
             document_id,
             time.perf_counter() - start,
         )
@@ -565,6 +719,8 @@ def process_document_pipeline(
         if resolved_document_type == "unidentified":
             resolved_document_type = "nomis"
 
+        justice_redact_commit_sha = get_justice_redact_commit_sha()
+
         detection_runtime = build_detection_runtime(
             doc_type=resolved_document_type,
             subject_name=document["subjectName"],
@@ -582,6 +738,11 @@ def process_document_pipeline(
             PROCESSING_PROGRESS_SETUP_COMPLETE,
         )
 
+        detection_session = DocumentDetectionSession(
+            runtime=detection_runtime,
+            total_page_count=page_count,
+            max_core_pages=PDF_PROCESSING_CHUNK_SIZE,
+        )
         combined_findings = []
         total_text_items = 0
 
@@ -614,6 +775,7 @@ def process_document_pipeline(
                     stage=stage,
                     completed=completed,
                     total=total,
+                    deferred_detection=True,
                 )
 
                 progress_reporter.report(progress)
@@ -641,10 +803,13 @@ def process_document_pipeline(
                 other_phrases=other_phrases_list,
                 runtime=detection_runtime,
                 progress_callback=report_chunk_progress,
+                validate_content=True,
+                check_active=check_validation_owner,
+                detection_session=detection_session,
             )
 
             _log_memory_snapshot(
-                point="after_detection",
+                point="after_extraction_and_context_collection",
                 document_id=document_id,
                 chunk_index=chunk_index,
                 chunk_count=len(chunks),
@@ -656,11 +821,17 @@ def process_document_pipeline(
             assert_processing_active(is_processing_active)
 
             _log_stage(
-                "detect_for_review_chunk",
+                "extract_review_chunk_and_collect_context",
                 document_id,
                 time.perf_counter() - chunk_start,
                 chunk_index=chunk_index,
                 chunk_count=len(chunks),
+                page_start=page_start,
+                page_end=page_end,
+            )
+
+            validate_review_chunk_pages(
+                chunk_result.get("pages"),
                 page_start=page_start,
                 page_end=page_end,
             )
@@ -701,12 +872,10 @@ def process_document_pipeline(
                 postprocessor_cache_size=len(detection_runtime.postprocessor_cache),
             )
 
-            for finding in chunk_result.get(
-                "findings",
-                [],
-            ):
-                finding["id"] = "finding_" f"{len(combined_findings) + 1:06d}"
-                combined_findings.append(finding)
+            # Detection is finalized only after every audited page has supplied
+            # its context. No chunk-local result may be published prematurely.
+            if chunk_result.get("findings"):
+                raise ReviewAssetIntegrityError("UNEXPECTED_CHUNK_LOCAL_FINDINGS")
 
             total_text_items += chunk_result.get(
                 "summary",
@@ -739,10 +908,9 @@ def process_document_pipeline(
                     "images",
                     [],
                 ):
-                    bbox = image.get("bbox")
+                    check_validation_owner()
 
-                    if not bbox:
-                        continue
+                    bbox = image["bbox"]
 
                     output_path = image_preview_dir / f"{image['imageId']}.png"
 
@@ -762,6 +930,15 @@ def process_document_pipeline(
                         output_path=output_path,
                     )
 
+                    validate_generated_image_preview(
+                        output_path,
+                        page_number=page["pageNumber"],
+                    )
+
+                    image["previewSha256"] = file_sha256(
+                        output_path
+                    )
+
                     preview_key = processing_claim_preview_image_key(
                         document_id,
                         job_id,
@@ -779,6 +956,20 @@ def process_document_pipeline(
                     image["imageUrl"] = (
                         f"/documents/{document_id}" f"/images/{image['imageId']}.png"
                     )
+
+            validated_image_count = (
+                validate_review_chunk_pages(
+                    chunk_result.get("pages"),
+                    page_start=page_start,
+                    page_end=page_end,
+                    document_id=document_id,
+                )
+            )
+
+            if validated_image_count != chunk["imageCount"]:
+                raise ReviewAssetIntegrityError(
+                    "REVIEW_IMAGE_COUNT_MISMATCH"
+                )
 
             _log_stage(
                 "preview_generation_and_upload_chunk",
@@ -805,6 +996,16 @@ def process_document_pipeline(
             }
 
             start = time.perf_counter()
+
+            chunk["reviewSha256"] = json_sha256(
+                review_chunk
+            )
+
+            validate_stored_review_chunk(
+                review_chunk,
+                chunk,
+                document_id=document_id,
+            )
 
             upload_json_to_s3(
                 review_chunk,
@@ -847,6 +1048,17 @@ def process_document_pipeline(
             }
 
             start = time.perf_counter()
+
+            chunk["searchSha256"] = json_sha256(
+                search_chunk
+            )
+
+            validate_stored_review_chunk(
+                search_chunk,
+                chunk,
+                document_id=document_id,
+                search=True,
+            )
 
             upload_json_to_s3(
                 search_chunk,
@@ -900,12 +1112,80 @@ def process_document_pipeline(
                 postprocessor_cache_size=len(detection_runtime.postprocessor_cache),
             )
 
+        if preview_count != total_images:
+            raise ReviewAssetIntegrityError(
+                "REVIEW_PREVIEW_COUNT_MISMATCH"
+            )
+
+        assert_processing_active(
+            is_processing_active
+        )
+
+        def report_detection_progress(completed: int, total: int) -> None:
+            progress_reporter.report(
+                PROCESSING_PROGRESS_ASSETS_COMPLETE
+                + (PROCESSING_PROGRESS_CHUNKS_COMPLETE - PROCESSING_PROGRESS_ASSETS_COMPLETE)
+                * completed // total
+            )
+
+        processing_snapshot = detection_session.processing_snapshot()
+
+        page_text = processing_snapshot["page_text"]
+
+        model_configuration = {
+            **processing_snapshot["model_configuration"],
+            "document_type": document["documentType"],
+            "effective_document_type": resolved_document_type,
+        }
+
+        detection_started = time.perf_counter()
+        combined_findings = serialise_review_findings(
+            detection_session.finalize(
+                progress_callback=report_detection_progress,
+                check_active=check_validation_owner,
+            )
+        )
+        assert_processing_active(is_processing_active)
+        progress_reporter.report(PROCESSING_PROGRESS_CHUNKS_COMPLETE)
+        _log_stage(
+            "detect_full_document_context",
+            document_id,
+            time.perf_counter() - detection_started,
+            total_findings=len(combined_findings),
+        )
+
         manifest = {
             "chunkSize": PDF_PROCESSING_CHUNK_SIZE,
             "totalPages": page_count,
             "totalImages": total_images,
+            "chunks": [
+                {
+                    key: value
+                    for key, value in chunk.items()
+                    if key not in {
+                        "reviewSha256",
+                        "searchSha256",
+                    }
+                }
+                for chunk in chunks
+            ],
+        }
+
+        review_manifest = {
+            **manifest,
+            "integrityVersion": REVIEW_INTEGRITY_VERSION,
             "chunks": chunks,
         }
+
+        review_manifest_sha256 = json_sha256(
+            review_manifest
+        )
+
+        validate_review_manifest(
+            review_manifest,
+            total_pages=page_count,
+            expected_sha256=review_manifest_sha256,
+        )
 
         start = time.perf_counter()
 
@@ -923,7 +1203,7 @@ def process_document_pipeline(
         start = time.perf_counter()
 
         upload_json_to_s3(
-            manifest,
+            review_manifest,
             processing_claim_review_manifest_key(document_id, job_id, claim_id),
         )
 
@@ -938,6 +1218,7 @@ def process_document_pipeline(
                 "totalPages": page_count,
                 "totalTextItems": total_text_items,
                 "totalFindings": len(combined_findings),
+                "totalImages": total_images,
             },
             "subjectDetails": {
                 "subjectName": (document["subjectName"] or ""),
@@ -953,6 +1234,8 @@ def process_document_pipeline(
                 "layout": "claim",
                 "jobId": job_id,
                 "claimId": claim_id,
+                "reviewIntegrityVersion": REVIEW_INTEGRITY_VERSION,
+                "reviewManifestSha256": review_manifest_sha256,
             },
         }
 
@@ -989,6 +1272,9 @@ def process_document_pipeline(
             job_id=job_id,
             claim_id=claim_id,
             review_json=result,
+            page_text=page_text,
+            justice_redact_commit_sha=justice_redact_commit_sha,
+            model_configuration=model_configuration,
             completed_at=datetime.now(timezone.utc),
         )
 
@@ -1058,11 +1344,17 @@ def process_document_pipeline(
         raise
 
     finally:
-        temp_pdf_path.unlink(
-            missing_ok=True,
-        )
+        try:
+            temporary_directory.cleanup()
 
-        shutil.rmtree(
-            image_preview_dir.parent,
-            ignore_errors=True,
-        )
+        except OSError as exc:
+            logger.error(
+                "document_processing_temporary_cleanup_failed",
+                extra={
+                    "event": (
+                        "document_processing_temporary_cleanup_failed"
+                    ),
+                    "document_id": document_id,
+                    "error_type": type(exc).__name__,
+                },
+            )

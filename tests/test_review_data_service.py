@@ -1,67 +1,109 @@
+from copy import deepcopy
+
+import pytest
+
 from app.services import review_data_service
+from app.services.document_processing_failures import (
+    ReviewAssetIntegrityError,
+)
+
+
+def _pages(start, end):
+    return [
+        {
+            "pageNumber": number,
+            "textItems": [],
+            "tables": [],
+            "images": [],
+        }
+        for number in range(start, end + 1)
+    ]
+
+
+def _result(document_id, total_pages, assets=None):
+    result = {
+        "documentId": document_id,
+        "summary": {
+            "totalPages": total_pages,
+            "totalFindings": 0,
+        },
+        "pages": [],
+        "findings": [],
+    }
+
+    if assets is not None:
+        result["processingAssets"] = assets
+
+    return result
+
+
+def _chunk(index, start, end):
+    return {
+        "chunkIndex": index,
+        "pageStart": start,
+        "pageEnd": end,
+    }
+
+
+def _configure(
+    monkeypatch,
+    *,
+    responses,
+    total_pages,
+    assets=None,
+):
+    reads = []
+
+    monkeypatch.setattr(
+        review_data_service,
+        "get_review_result",
+        lambda document_id: _result(
+            document_id,
+            total_pages,
+            assets,
+        ),
+    )
+
+    def download(key):
+        reads.append(key)
+        return deepcopy(responses[key])
+
+    monkeypatch.setattr(
+        review_data_service,
+        "download_json_from_s3",
+        download,
+    )
+
+    return reads
 
 
 def test_get_review_pages_loads_only_overlapping_chunks(
     monkeypatch,
 ):
-    reads = []
+    prefix = "documents/document-123/review"
 
-    # Legacy documents have no processingAssets metadata.
-    # Never connect to a real database in these unit tests.
-    monkeypatch.setattr(
-        review_data_service,
-        "get_review_result",
-        lambda document_id: {"documentId": document_id},
-    )
-
-    manifest_key = "documents/document-123/review/manifest.json"
+    manifest_key = f"{prefix}/manifest.json"
+    first_key = f"{prefix}/chunks/0001.json"
+    second_key = f"{prefix}/chunks/0002.json"
 
     responses = {
         manifest_key: {
             "chunkSize": 100,
             "totalPages": 300,
             "chunks": [
-                {
-                    "chunkIndex": 1,
-                    "pageStart": 1,
-                    "pageEnd": 100,
-                },
-                {
-                    "chunkIndex": 2,
-                    "pageStart": 101,
-                    "pageEnd": 200,
-                },
-                {
-                    "chunkIndex": 3,
-                    "pageStart": 201,
-                    "pageEnd": 300,
-                },
+                _chunk(1, 1, 100),
+                _chunk(2, 101, 200),
+                _chunk(3, 201, 300),
             ],
         },
-        "documents/document-123/review/chunks/0001.json": {
-            "pages": [
-                {"pageNumber": 75},
-                {"pageNumber": 76},
-                {"pageNumber": 100},
-            ],
-        },
-        "documents/document-123/review/chunks/0002.json": {
-            "pages": [
-                {"pageNumber": 101},
-                {"pageNumber": 125},
-                {"pageNumber": 126},
-            ],
-        },
+        first_key: {"pages": _pages(1, 100)},
+        second_key: {"pages": _pages(101, 200)},
     }
 
-    def fake_download_json_from_s3(key):
-        reads.append(key)
-        return responses[key]
-
-    monkeypatch.setattr(
-        review_data_service,
-        "download_json_from_s3",
-        fake_download_json_from_s3,
+    reads = _configure(
+        monkeypatch,
+        responses=responses,
+        total_pages=300,
     )
 
     pages = review_data_service.get_review_pages(
@@ -70,67 +112,37 @@ def test_get_review_pages_loads_only_overlapping_chunks(
         page_end=125,
     )
 
-    assert pages == [
-        {"pageNumber": 76},
-        {"pageNumber": 100},
-        {"pageNumber": 101},
-        {"pageNumber": 125},
-    ]
+    assert pages == _pages(76, 125)
 
     assert reads == [
-        "documents/document-123/review/manifest.json",
-        "documents/document-123/review/chunks/0001.json",
-        "documents/document-123/review/chunks/0002.json",
+        manifest_key,
+        first_key,
+        second_key,
     ]
 
 
 def test_get_review_pages_loads_single_storage_chunk_when_possible(
     monkeypatch,
 ):
-    reads = []
+    prefix = "documents/document-123/review"
 
-    # Legacy documents have no processingAssets metadata.
-    # Never connect to a real database in these unit tests.
-    monkeypatch.setattr(
-        review_data_service,
-        "get_review_result",
-        lambda document_id: {"documentId": document_id},
-    )
+    manifest_key = f"{prefix}/manifest.json"
+    first_key = f"{prefix}/chunks/0001.json"
 
-    responses = {
-        "documents/document-123/review/manifest.json": {
-            "chunkSize": 100,
-            "totalPages": 200,
-            "chunks": [
-                {
-                    "chunkIndex": 1,
-                    "pageStart": 1,
-                    "pageEnd": 100,
-                },
-                {
-                    "chunkIndex": 2,
-                    "pageStart": 101,
-                    "pageEnd": 200,
-                },
-            ],
+    reads = _configure(
+        monkeypatch,
+        total_pages=200,
+        responses={
+            manifest_key: {
+                "chunkSize": 100,
+                "totalPages": 200,
+                "chunks": [
+                    _chunk(1, 1, 100),
+                    _chunk(2, 101, 200),
+                ],
+            },
+            first_key: {"pages": _pages(1, 100)},
         },
-        "documents/document-123/review/chunks/0001.json": {
-            "pages": [
-                {"pageNumber": 1},
-                {"pageNumber": 50},
-                {"pageNumber": 51},
-            ],
-        },
-    }
-
-    def fake_download_json_from_s3(key):
-        reads.append(key)
-        return responses[key]
-
-    monkeypatch.setattr(
-        review_data_service,
-        "download_json_from_s3",
-        fake_download_json_from_s3,
     )
 
     pages = review_data_service.get_review_pages(
@@ -139,242 +151,125 @@ def test_get_review_pages_loads_single_storage_chunk_when_possible(
         page_end=50,
     )
 
-    assert pages == [
-        {"pageNumber": 1},
-        {"pageNumber": 50},
-    ]
+    assert pages == _pages(1, 50)
 
     assert reads == [
-        "documents/document-123/review/manifest.json",
-        "documents/document-123/review/chunks/0001.json",
+        manifest_key,
+        first_key,
     ]
 
 
 def test_get_review_search_pages_combines_chunks_in_page_order(
     monkeypatch,
 ):
-    reads = []
+    prefix = "documents/document-123/review"
 
-    # Legacy documents have no processingAssets metadata.
-    # Never connect to a real database in these unit tests.
-    monkeypatch.setattr(
-        review_data_service,
-        "get_review_result",
-        lambda document_id: {"documentId": document_id},
-    )
+    manifest_key = f"{prefix}/manifest.json"
+    first_key = f"{prefix}/search/0001.json"
+    second_key = f"{prefix}/search/0002.json"
 
-    responses = {
-        "documents/document-123/review/manifest.json": {
-            "chunkSize": 100,
-            "totalPages": 200,
-            "chunks": [
-                {
-                    "chunkIndex": 2,
-                    "pageStart": 101,
-                    "pageEnd": 200,
-                },
-                {
-                    "chunkIndex": 1,
-                    "pageStart": 1,
-                    "pageEnd": 100,
-                },
-            ],
+    first_pages = _pages(1, 100)
+    second_pages = _pages(101, 200)
+
+    first_pages[0]["textItems"] = [
+        {
+            "itemId": "item-1",
+            "text": "first page",
+        }
+    ]
+
+    second_pages[0]["textItems"] = [
+        {
+            "itemId": "item-101",
+            "text": "later page",
+        }
+    ]
+
+    reads = _configure(
+        monkeypatch,
+        total_pages=200,
+        responses={
+            manifest_key: {
+                "chunkSize": 100,
+                "totalPages": 200,
+                "chunks": [
+                    _chunk(2, 101, 200),
+                    _chunk(1, 1, 100),
+                ],
+            },
+            first_key: {"pages": first_pages},
+            second_key: {"pages": second_pages},
         },
-        "documents/document-123/review/search/0001.json": {
-            "pages": [
-                {
-                    "pageNumber": 1,
-                    "textItems": [
-                        {
-                            "itemId": "item-1",
-                            "text": "first page",
-                        }
-                    ],
-                    "tables": [],
-                    "images": [],
-                }
-            ],
-        },
-        "documents/document-123/review/search/0002.json": {
-            "pages": [
-                {
-                    "pageNumber": 101,
-                    "textItems": [
-                        {
-                            "itemId": "item-101",
-                            "text": "later page",
-                        }
-                    ],
-                    "tables": [],
-                    "images": [],
-                }
-            ],
-        },
-    }
-
-    def fake_download_json_from_s3(key):
-        reads.append(key)
-        return responses[key]
-
-    monkeypatch.setattr(
-        review_data_service,
-        "download_json_from_s3",
-        fake_download_json_from_s3,
     )
 
     pages = review_data_service.get_review_search_pages(
         document_id="document-123",
     )
 
-    assert [page["pageNumber"] for page in pages] == [1, 101]
+    assert pages == first_pages + second_pages
 
     assert reads == [
-        "documents/document-123/review/manifest.json",
-        "documents/document-123/review/search/0001.json",
-        "documents/document-123/review/search/0002.json",
+        manifest_key,
+        first_key,
+        second_key,
     ]
 
 
-def test_review_data_uses_published_processing_job_assets(
+@pytest.mark.parametrize(
+    "layout, first_index",
+    [
+        ("job", 0),
+        ("claim", 1),
+    ],
+)
+def test_review_data_uses_published_processing_assets(
     monkeypatch,
+    layout,
+    first_index,
 ):
-    document_id = "document-123"
-    job_id = "job-456"
-
-    monkeypatch.setattr(
-        review_data_service,
-        "get_review_result",
-        lambda document_id: {
-            "documentId": document_id,
-            "processingAssets": {
-                "layout": "job",
-                "jobId": job_id,
-            },
-        },
-    )
-
-    prefix = (
-        f"documents/{document_id}/"
-        f"processing-jobs/{job_id}/review"
-    )
-
-    manifest_key = f"{prefix}/manifest.json"
-    review_chunk_key = f"{prefix}/chunks/0000.json"
-    search_chunk_key = f"{prefix}/search/0000.json"
-
-    responses = {
-        manifest_key: {
-            "chunks": [
-                {
-                    "chunkIndex": 0,
-                    "pageStart": 1,
-                    "pageEnd": 10,
-                },
-            ],
-        },
-        review_chunk_key: {
-            "pages": [
-                {"pageNumber": 1},
-                {"pageNumber": 2},
-            ],
-        },
-        search_chunk_key: {
-            "pages": [
-                {
-                    "pageNumber": 1,
-                    "textItems": [],
-                    "tables": [],
-                    "images": [],
-                },
-            ],
-        },
-    }
-
-    reads = []
-
-    def fake_download_json_from_s3(key):
-        reads.append(key)
-        return responses[key]
-
-    monkeypatch.setattr(
-        review_data_service,
-        "download_json_from_s3",
-        fake_download_json_from_s3,
-    )
-
-    pages = review_data_service.get_review_pages(
-        document_id=document_id,
-        page_start=1,
-        page_end=1,
-    )
-
-    assert [page["pageNumber"] for page in pages] == [1]
-
-    search_pages = review_data_service.get_review_search_pages(
-        document_id=document_id,
-    )
-
-    assert [page["pageNumber"] for page in search_pages] == [1]
-
-    assert reads == [
-        manifest_key,
-        review_chunk_key,
-        manifest_key,
-        search_chunk_key,
-    ]
-
-
-def test_review_data_reads_only_published_claim_assets(monkeypatch):
     document_id = "document-123"
     job_id = "job-456"
     claim_id = "claim-winning"
 
-    prefix = (
-        f"documents/{document_id}/processing-jobs/{job_id}/"
-        f"claims/{claim_id}/review"
-    )
-
-    monkeypatch.setattr(
-        review_data_service,
-        "get_review_result",
-        lambda document_id: {
-            "documentId": document_id,
-            "processingAssets": {
-                "layout": "claim",
-                "jobId": job_id,
-                "claimId": claim_id,
-            },
-        },
-    )
-
-    responses = {
-        f"{prefix}/manifest.json": {
-            "chunks": [
-                {
-                    "chunkIndex": 1,
-                    "pageStart": 1,
-                    "pageEnd": 100,
-                },
-            ],
-        },
-        f"{prefix}/chunks/0001.json": {
-            "pages": [{"pageNumber": 1, "textItems": []}],
-        },
-        f"{prefix}/search/0001.json": {
-            "pages": [{"pageNumber": 1, "textItems": []}],
-        },
+    assets = {
+        "layout": layout,
+        "jobId": job_id,
     }
 
-    reads = []
+    prefix = (
+        f"documents/{document_id}/"
+        f"processing-jobs/{job_id}"
+    )
 
-    def fake_download(key):
-        reads.append(key)
-        return responses[key]
+    if layout == "claim":
+        assets["claimId"] = claim_id
+        prefix += f"/claims/{claim_id}"
 
-    monkeypatch.setattr(
-        review_data_service,
-        "download_json_from_s3",
-        fake_download,
+    prefix += "/review"
+
+    manifest_key = f"{prefix}/manifest.json"
+
+    review_key = (
+        f"{prefix}/chunks/{first_index:04d}.json"
+    )
+
+    search_key = (
+        f"{prefix}/search/{first_index:04d}.json"
+    )
+
+    reads = _configure(
+        monkeypatch,
+        total_pages=10,
+        assets=assets,
+        responses={
+            manifest_key: {
+                "chunks": [
+                    _chunk(first_index, 1, 10),
+                ],
+            },
+            review_key: {"pages": _pages(1, 10)},
+            search_key: {"pages": _pages(1, 10)},
+        },
     )
 
     pages = review_data_service.get_review_pages(
@@ -383,39 +278,40 @@ def test_review_data_reads_only_published_claim_assets(monkeypatch):
         page_end=1,
     )
 
-    search_pages = review_data_service.get_review_search_pages(
+    assert pages == _pages(1, 1)
+
+    search = review_data_service.get_review_search_pages(
         document_id=document_id,
     )
 
-    assert [page["pageNumber"] for page in pages] == [1]
-    assert [page["pageNumber"] for page in search_pages] == [1]
+    assert search == _pages(1, 10)
 
     assert reads == [
-        f"{prefix}/manifest.json",
-        f"{prefix}/chunks/0001.json",
-        f"{prefix}/manifest.json",
-        f"{prefix}/search/0001.json",
+        manifest_key,
+        review_key,
+        manifest_key,
+        search_key,
     ]
 
 
-def test_review_data_rejects_incomplete_claim_metadata(monkeypatch):
-    import pytest
-
+def test_review_data_rejects_incomplete_claim_metadata(
+    monkeypatch,
+):
     monkeypatch.setattr(
         review_data_service,
         "get_review_result",
-        lambda document_id: {
-            "documentId": document_id,
-            "processingAssets": {
+        lambda document_id: _result(
+            document_id,
+            10,
+            {
                 "layout": "claim",
                 "jobId": "job-456",
-                # Missing claimId must not trigger legacy fallback.
             },
-        },
+        ),
     )
 
     def unexpected_download(key):
-        pytest.fail(f"Unexpected S3 read: {key}")
+        pytest.fail("Unexpected S3 read")
 
     monkeypatch.setattr(
         review_data_service,
@@ -424,8 +320,8 @@ def test_review_data_rejects_incomplete_claim_metadata(monkeypatch):
     )
 
     with pytest.raises(
-        ValueError,
-        match="Invalid processing asset storage metadata",
+        ReviewAssetIntegrityError,
+        match="INVALID_PROCESSING_ASSET_METADATA",
     ):
         review_data_service.get_review_pages(
             document_id="document-123",

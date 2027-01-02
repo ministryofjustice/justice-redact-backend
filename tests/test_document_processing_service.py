@@ -587,3 +587,16 @@ def test_processing_progress_reporter_rejects_invalid_progress(
         match="Processing progress must be between 0 and 99",
     ):
         reporter.report(progress)
+
+
+
+def test_deferred_detection_reserves_progress_for_full_context():
+    calculate = document_processing_service.calculate_chunk_processing_progress
+    assert calculate(
+        total_pages=200, page_start=1, page_end=100, stage="persistence",
+        completed=4, total=4, deferred_detection=True,
+    ) == 35
+    assert calculate(
+        total_pages=200, page_start=101, page_end=200, stage="persistence",
+        completed=4, total=4, deferred_detection=True,
+    ) == document_processing_service.PROCESSING_PROGRESS_ASSETS_COMPLETE == 70

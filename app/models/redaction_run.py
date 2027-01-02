@@ -25,6 +25,11 @@ class RedactionRun(Base):
         nullable=False,
     )
 
+    export_version = Column(
+        Integer,
+        nullable=True,
+    )
+
     status = Column(
         String,
         nullable=False,

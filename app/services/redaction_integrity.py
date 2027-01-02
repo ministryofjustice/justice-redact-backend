@@ -7,6 +7,10 @@ redaction payloads.
 from collections import Counter
 
 from app.logging_config import logger
+from app.models.redaction_models import ImageAreaRedactionDecision
+
+
+REDACTION_INTEGRITY_FAILED = "REDACTION_INTEGRITY_FAILED"
 
 
 class RedactionIntegrityError(RuntimeError):
@@ -45,12 +49,29 @@ def _kind(decision):
     return "unknown"
 
 
-def _signature(decision):
-    rect = getattr(decision, "rect", None)
+def _signature(decision, *, expected_conversion=False):
+    # A validated image-area request can include drawing padding.
+    # Its expected PDF geometry is the intersection with the image.
+    #
+    # Only transform the requested decision. The actual converted
+    # decision must be compared without further normalization, so
+    # incorrect or incomplete conversion cannot pass validation.
+    expected_image_area = (
+        expected_conversion
+        and isinstance(decision, ImageAreaRedactionDecision)
+    )
+
+    rect = (
+        decision.pdf_rect()
+        if expected_image_area
+        else getattr(decision, "rect", None)
+    )
 
     area = (
         tuple(
-            getattr(rect, key, None)
+            rect[key]
+            if expected_image_area and isinstance(rect, dict)
+            else getattr(rect, key, None)
             for key in ("x0", "y0", "x1", "y1")
         )
         if rect is not None
@@ -169,7 +190,10 @@ def assert_manual_conversion_complete(
     )
 
     for index, decision in requested:
-        signature = _signature(decision)
+        signature = _signature(
+            decision,
+            expected_conversion=True,
+        )
 
         if converted[signature] <= 0:
             _fail(

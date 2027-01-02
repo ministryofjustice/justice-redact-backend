@@ -27,6 +27,9 @@ def publish_review_result_if_processing_owner(
     job_id: str,
     claim_id: str,
     review_json: dict,
+    page_text: list[dict],
+    justice_redact_commit_sha: str,
+    model_configuration: dict,
     completed_at: datetime,
 ) -> bool:
     with SessionLocal() as session:
@@ -57,6 +60,12 @@ def publish_review_result_if_processing_owner(
             session.add(review_result)
         else:
             review_result.review_json = review_json
+
+        review_result.page_text = page_text
+        review_result.justice_redact_commit_sha = (
+            justice_redact_commit_sha
+        )
+        review_result.model_configuration = model_configuration
 
         document.status = "ready_for_review"
         document.processing_progress = 100

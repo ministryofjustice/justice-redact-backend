@@ -5,6 +5,10 @@ from sqlalchemy import and_, case, or_, select, update
 from app.core.database import SessionLocal
 from app.models.document import Document
 from app.models.user import User
+from app.services.document_processing_failures import (
+    PROCESSING_FAILURE_CODES,
+    get_processing_failure_code,
+)
 
 
 DOCUMENT_RESUME_LIFETIME = timedelta(days=30)
@@ -78,6 +82,10 @@ def document_to_dict(document: Document) -> dict:
             else None
         ),
         "errorMessage": document.error_message,
+        "processingFailureCode": get_processing_failure_code(
+            document.status,
+            document.error_message,
+        ),
     }
 
 
@@ -441,7 +449,16 @@ def fail_document_processing_attempt(
     job_id: str,
     claim_id: str,
     terminal: bool,
+    failure_code: str | None = None,
 ) -> bool:
+    if failure_code is not None and (
+        not terminal
+        or failure_code not in PROCESSING_FAILURE_CODES
+    ):
+        raise ValueError(
+            "Invalid terminal processing failure code"
+        )
+
     with SessionLocal() as session:
         result = session.execute(
             update(Document)
@@ -458,6 +475,7 @@ def fail_document_processing_attempt(
                 ),
                 processing_claim_id=None,
                 processing_lease_expires_at=None,
+                error_message=failure_code,
             )
         )
 
