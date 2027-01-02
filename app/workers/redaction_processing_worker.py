@@ -5,6 +5,10 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
+from justice_redact.pdf_handler.word_mapping import (
+    TextGeometryIntegrityError,
+)
+
 from app.logging_config import configure_logging, logger
 from app.models.redaction_models import ApplyRedactionsRequest
 from app.services.redaction_integrity import (
@@ -431,7 +435,10 @@ def process_sqs_message(message: dict) -> None:
     except Exception as exc:
         integrity_failure = isinstance(
             exc,
-            RedactionIntegrityError,
+            (
+                RedactionIntegrityError,
+                TextGeometryIntegrityError,
+            ),
         )
 
         terminal = (

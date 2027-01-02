@@ -688,3 +688,85 @@ def test_other_terminal_failures_preserve_existing_dlq_behaviour(
     assert calls["failures"] == []
     assert calls["cleanup"] == []
     assert calls["acknowledgements"] == []
+
+
+@pytest.mark.parametrize("receive_count", [1, 2, 3])
+def test_source_text_geometry_failure_is_immediately_terminal(
+    monkeypatch,
+    receive_count,
+):
+    calls, objects, prefix, published_prefix = (
+        _configure_worker(
+            monkeypatch,
+            processing_error=worker.TextGeometryIntegrityError(
+                "UNMAPPED_TEXT_CHARACTERS"
+            ),
+        )
+    )
+
+    worker.process_sqs_message(
+        _message(receive_count)
+    )
+
+    assert len(calls["failures"]) == 1
+
+    failure = calls["failures"][0]
+
+    assert failure["terminal"] is True
+    assert failure["error_message"] == (
+        "REDACTION_INTEGRITY_FAILED"
+    )
+
+    assert calls["completions"] == []
+    assert calls["cleanup"] == [prefix]
+
+    assert len(calls["acknowledgements"]) == 1
+
+    assert not any(
+        key.startswith(prefix)
+        for key in objects
+    )
+
+    # Previously published exports remain untouched.
+    assert (
+        objects[published_prefix + "exports/redacted.pdf"]
+        == b"PUBLISHED"
+    )
+
+
+def test_source_text_geometry_failure_preserves_lost_claim(
+    monkeypatch,
+):
+    calls, objects, prefix, published_prefix = (
+        _configure_worker(
+            monkeypatch,
+            failure_accepted=False,
+            processing_error=worker.TextGeometryIntegrityError(
+                "SOURCE_WORD_OCCURRENCE_MISMATCH"
+            ),
+        )
+    )
+
+    worker.process_sqs_message(
+        _message(1)
+    )
+
+    assert len(calls["failures"]) == 1
+    assert calls["failures"][0]["terminal"] is True
+
+    # Without authority to commit the failed state, the worker
+    # must not remove any export objects.
+    assert calls["cleanup"] == []
+    assert calls["completions"] == []
+
+    assert len(calls["acknowledgements"]) == 1
+
+    assert (
+        objects[prefix + "exports/redacted.pdf"]
+        == b"PARTIAL"
+    )
+
+    assert (
+        objects[published_prefix + "exports/redacted.pdf"]
+        == b"PUBLISHED"
+    )
